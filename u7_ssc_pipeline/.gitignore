@@ -1,0 +1,42 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Environment variables and secrets
+.env
+.env.local
+*.key
+*.pem
+
+# Pipeline runtime workspace & outputs (never commit exam content or local DBs)
+workspace/
+cbt_output/
+reports/
+checkpoints/
+temp_crops/
+*.db
+*.sqlite
+*.sqlite3
+
+# Pytest & Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

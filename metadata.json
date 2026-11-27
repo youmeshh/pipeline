@@ -1,0 +1,6 @@
+{
+  "name": "U7 Academy SSC CGL PDF-to-CBT Pipeline",
+  "description": "Reusable Python 3.10+ engineering codebase and verification suite for the U7 Academy SSC CGL PDF-to-CBT Automation Pipeline with strict Zero-Tolerance Quality Control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,72 @@
+{
+  "schema_version": "1.0.0",
+  "description": "U7 Academy SSC CGL Error Learning Database seeded from the 01 October 2026 Tier-1 Shift 1 pilot audit (76 VERIFIED, 15 MISMATCH, 9 NEEDS_REVIEW).",
+  "pilot_reference": {
+    "exam": "SSC CGL Tier-1",
+    "date": "2026-10-01",
+    "shift": "Shift 1",
+    "total_questions": 100,
+    "verified": 76,
+    "mismatch": 15,
+    "needs_review": 9,
+    "missing": 0,
+    "duplicate": 0
+  },
+  "known_error_patterns": [
+    {
+      "pattern_id": "ERR_PAT_001",
+      "pdf_type": "HYBRID",
+      "layout": "Digialm_SingleColumn_KaTeX",
+      "extraction_method": "pymupdf_spans",
+      "error_category": "DETACHED_KATEX_MATH",
+      "root_cause": "KaTeX/CMMI fonts split exponents, fraction numerators/denominators, and degree symbols into vertically offset micro-spans or Private Use Area glyphs.",
+      "correction_method": "vector_math_reconstructor",
+      "verification_evidence": "Baseline vertical delta inspection + strict Unicode superscript/fraction normalization without LaTeX residue.",
+      "reusability": "HIGH — Automatically activated whenever PDFClassifier detects KaTeX/CMMI/CMSY font names."
+    },
+    {
+      "pattern_id": "ERR_PAT_002",
+      "pdf_type": "HYBRID",
+      "layout": "Reasoning_Vector_Grid",
+      "extraction_method": "pymupdf_spans",
+      "error_category": "MATRIX_DIAGRAM_MISSING",
+      "root_cause": "Reasoning number-matrix and figure-matrix grids are drawn as 16+ vector line/rect paths rather than embedded XObject raster images.",
+      "correction_method": "diagram_extractor_vector_clustering",
+      "verification_evidence": "Cluster >=16 contiguous vector paths within question vertical territory and render padded 200 DPI crop.",
+      "reusability": "HIGH — Activated on all pages with vector_drawing_count >= 16 inside a question bbox."
+    },
+    {
+      "pattern_id": "ERR_PAT_003",
+      "pdf_type": "HYBRID",
+      "layout": "Visual_Option_Boxes",
+      "extraction_method": "tight_bbox_crop",
+      "error_category": "OPTION_CROP_TRUNCATED",
+      "root_cause": "Tight bounding box around option figures clipped outer border lines, arrowheads, and mirror orientation markers.",
+      "correction_method": "padded_option_crop_6pt",
+      "verification_evidence": "DiagramExtractor.pad_option_crop_bbox adds 6.0 pt safety margin clamped to page bounds.",
+      "reusability": "HIGH — Enforced globally for all option_A..option_D visual crops."
+    },
+    {
+      "pattern_id": "ERR_PAT_004",
+      "pdf_type": "TEXT_BASED",
+      "layout": "MultiLine_Statement_Options",
+      "extraction_method": "single_line_regex",
+      "error_category": "MULTILINE_OPTION_BOUNDARY",
+      "root_cause": "Options spanning 2-3 lines (or bilingual options stacked vertically) were truncated after the first line break.",
+      "correction_method": "stateful_option_accumulator",
+      "verification_evidence": "OptionParser accumulates all continuation lines under active option ID until the next sequential option marker (A->B->C->D).",
+      "reusability": "HIGH — Default stateful machine in core/option_parser.py."
+    },
+    {
+      "pattern_id": "ERR_PAT_005",
+      "pdf_type": "TEXT_BASED",
+      "layout": "English_Comprehension_Underlined_Segments",
+      "extraction_method": "font_flag_only",
+      "error_category": "RICH_FORMATTING_LOSS",
+      "root_cause": "Underlined idioms/phrases in Section 4 (Q76-Q100) were rendered as vector horizontal lines below text spans instead of font flag bit masks.",
+      "correction_method": "vector_underline_span_intersection",
+      "verification_evidence": "RichTextDetector intersects horizontal vector lines with span bottom edges and emits Flutter-compatible [underline:...] markers without HTML <u> tags.",
+      "reusability": "HIGH — Active across all English Comprehension and Reasoning questions."
+    }
+  ]
+}

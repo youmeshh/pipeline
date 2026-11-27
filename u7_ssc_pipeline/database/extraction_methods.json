@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Registry of deterministic and AI-assisted extraction methods ordered by priority and CPU/RAM cost.",
+  "methods": [
+    {
+      "method_id": "pymupdf_spans",
+      "priority": 1,
+      "deterministic": true,
+      "requires_ocr": false,
+      "requires_ai": false,
+      "target_categories": ["TEXT_BASED"],
+      "description": "Direct PyMuPDF font-span extraction with bounding boxes and superscript bitmask detection."
+    },
+    {
+      "method_id": "vector_math_reconstructor",
+      "priority": 2,
+      "deterministic": true,
+      "requires_ocr": false,
+      "requires_ai": false,
+      "target_categories": ["TEXT_BASED", "HYBRID"],
+      "description": "Spatial baseline offset analyzer for detached KaTeX exponents, radicals, and vector underlines."
+    },
+    {
+      "method_id": "pdfplumber_layout",
+      "priority": 3,
+      "deterministic": true,
+      "requires_ocr": false,
+      "requires_ai": false,
+      "target_categories": ["TEXT_BASED", "HYBRID"],
+      "description": "Secondary layout and table-aware text extraction via pdfplumber character clustering."
+    },
+    {
+      "method_id": "hybrid_text_and_ocr",
+      "priority": 4,
+      "deterministic": true,
+      "requires_ocr": true,
+      "requires_ai": false,
+      "target_categories": ["HYBRID"],
+      "description": "Merges selectable PDF text with cropped region OCR using IoU bounding-box deduplication."
+    },
+    {
+      "method_id": "ocr_auto",
+      "priority": 5,
+      "deterministic": true,
+      "requires_ocr": true,
+      "requires_ai": false,
+      "target_categories": ["SCANNED", "IMAGE_ONLY"],
+      "description": "Full-page or region OCR via modular adapter (RapidOCR ONNX CPU or Tesseract eng+hin)."
+    },
+    {
+      "method_id": "gemini_vision_assisted",
+      "priority": 6,
+      "deterministic": false,
+      "requires_ocr": false,
+      "requires_ai": true,
+      "target_categories": ["HYBRID", "SCANNED", "IMAGE_ONLY"],
+      "description": "Selective Gemini Vision analysis for unresolved math/OCR crops; requires mandatory SourceVerificationEngine check before acceptance."
+    }
+  ]
+}

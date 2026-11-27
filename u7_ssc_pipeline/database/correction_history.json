@@ -1,0 +1,35 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Audit log of autonomous self-correction records verified against original PDF source evidence.",
+  "rule": "Never trust historical corrections automatically without re-verifying against the current source PDF.",
+  "seed_records": [
+    {
+      "record_id": "SEED_20261001_T1_S1_Q054",
+      "source_filename": "SSC_CGL_01_Oct_2026_Tier1_Shift1.pdf",
+      "question_number": 54,
+      "pdf_category": "HYBRID",
+      "error_category": "DETACHED_KATEX_MATH",
+      "initial_status": "MISMATCH",
+      "final_status": "VERIFIED",
+      "previous_method": "pymupdf_spans",
+      "selected_method": "vector_math_reconstructor",
+      "used_gemini_ai": false,
+      "evidence_verified": true,
+      "notes": "Reconstructed detached superscripts and fractions into strict Unicode (x² + 1/x² = 7) with 100% source coordinate match."
+    },
+    {
+      "record_id": "SEED_20261001_T1_S1_Q019",
+      "source_filename": "SSC_CGL_01_Oct_2026_Tier1_Shift1.pdf",
+      "question_number": 19,
+      "pdf_category": "HYBRID",
+      "error_category": "MATRIX_DIAGRAM_MISSING",
+      "initial_status": "NEEDS_REVIEW",
+      "final_status": "VERIFIED",
+      "previous_method": "pymupdf_spans",
+      "selected_method": "diagram_extractor_vector_clustering",
+      "used_gemini_ai": false,
+      "evidence_verified": true,
+      "notes": "Detected 24 vector grid segments inside Q19 bbox and extracted padded 200 DPI matrix diagram crop."
+    }
+  ]
+}

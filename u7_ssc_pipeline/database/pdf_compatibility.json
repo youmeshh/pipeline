@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0.0",
+  "description": "PDF Producer and Layout Compatibility Profiles for the 796 SSC CGL PYQ PDF Collection.",
+  "profiles": [
+    {
+      "profile_id": "SSC_DIGIALM_RESPONSE_SHEET_HYBRID",
+      "pdf_category": "HYBRID",
+      "characteristics": [
+        "Contains selectable English/Hindi Unicode text",
+        "Uses KaTeX or embedded vector paths for fractions and matrices",
+        "Marks official correct option with green highlight or check icon"
+      ],
+      "recommended_primary_method": "vector_math_reconstructor",
+      "recommended_fallback_method": "hybrid_text_and_ocr"
+    },
+    {
+      "profile_id": "SSC_TEXT_COMPILATION_BILINGUAL",
+      "pdf_category": "TEXT_BASED",
+      "characteristics": [
+        "Clean selectable text streams in English and Devanagari Unicode",
+        "Two-column or single-column question layout",
+        "Answer key table located at end of document"
+      ],
+      "recommended_primary_method": "pymupdf_spans",
+      "recommended_fallback_method": "pdfplumber_layout"
+    },
+    {
+      "profile_id": "SSC_SCANNED_ARCHIVE_PAPER",
+      "pdf_category": "SCANNED",
+      "characteristics": [
+        "Full-page raster images (>65% page area coverage)",
+        "Negligible selectable text (<25 characters per page)"
+      ],
+      "recommended_primary_method": "ocr_auto",
+      "recommended_fallback_method": "gemini_vision_assisted"
+    }
+  ]
+}
