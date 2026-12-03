@@ -12,12 +12,14 @@ from typing import Any, Dict, List, Optional
 
 
 class PDFCategory(str, Enum):
-    """Classification of a PDF document or individual page."""
+    """Classification of a PDF document or individual page (Section 3.4 Intelligent Hybrid Routing)."""
 
     TEXT_BASED = "TEXT_BASED"
     SCANNED = "SCANNED"
     IMAGE_ONLY = "IMAGE_ONLY"
     HYBRID = "HYBRID"
+    CORRUPTED_OR_INCOMPLETE = "CORRUPTED_OR_INCOMPLETE"
+    NOTICE_OR_NON_EXAM = "NOTICE_OR_NON_EXAM"
     UNKNOWN = "UNKNOWN"
 
 

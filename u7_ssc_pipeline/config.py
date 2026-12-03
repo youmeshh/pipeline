@@ -63,6 +63,8 @@ class ResourceConfig:
     max_memory_mb: int = field(default_factory=lambda: _env_int("U7_MAX_MEMORY_MB", 5500))
     page_batch_size: int = field(default_factory=lambda: _env_int("U7_PAGE_BATCH_SIZE", 5))
     render_dpi: int = field(default_factory=lambda: _env_int("U7_RENDER_DPI", 200))
+    default_render_dpi: int = field(default_factory=lambda: _env_int("U7_DEFAULT_RENDER_DPI", 180))
+    high_res_crop_dpi: int = field(default_factory=lambda: _env_int("U7_HIGH_RES_CROP_DPI", 300))
     enable_gc_per_page: bool = True
 
     def validate(self) -> None:
@@ -79,13 +81,16 @@ class ResourceConfig:
 
 @dataclass
 class AIConfig:
-    """Google Gemini API configuration with selective triggering and safe offline mode."""
+    """Google Gemini API configuration with AI-First Hybrid routing, caching, cost tracking, and safe offline mode."""
 
     api_key: Optional[str] = field(
         default_factory=lambda: os.environ.get("GEMINI_API_KEY") or None
     )
     model_id: str = field(
         default_factory=lambda: os.environ.get("U7_GEMINI_MODEL", "gemini-2.5-flash")
+    )
+    fallback_model_id: str = field(
+        default_factory=lambda: os.environ.get("U7_GEMINI_FALLBACK_MODEL", "gemini-2.0-flash")
     )
     enable_ai: bool = field(
         default_factory=lambda: _env_bool("U7_ENABLE_AI", True)
@@ -98,6 +103,15 @@ class AIConfig:
     )
     rate_limit_rpm: int = field(
         default_factory=lambda: _env_int("U7_AI_RATE_LIMIT_RPM", 15)
+    )
+    enable_response_cache: bool = field(
+        default_factory=lambda: _env_bool("U7_AI_ENABLE_CACHE", True)
+    )
+    cost_per_1m_input_usd: float = field(
+        default_factory=lambda: _env_float("U7_AI_COST_PER_1M_INPUT_USD", 0.15)
+    )
+    cost_per_1m_output_usd: float = field(
+        default_factory=lambda: _env_float("U7_AI_COST_PER_1M_OUTPUT_USD", 0.60)
     )
 
     @property
@@ -129,8 +143,20 @@ class QualityPolicyConfig:
     max_question_length: int = 20000
     max_option_length: int = 1000
     max_explanation_length: int = 5000
-    min_options_per_question: int = 4
-    max_options_per_question: int = 4
+    # Configurable option count bounds (default 2..6 to avoid universal 4-option hardcoding,
+    # while supporting exact option count validation against source evidence)
+    min_options_per_question: int = field(
+        default_factory=lambda: _env_int("U7_MIN_OPTIONS_PER_QUESTION", 2)
+    )
+    max_options_per_question: int = field(
+        default_factory=lambda: _env_int("U7_MAX_OPTIONS_PER_QUESTION", 6)
+    )
+    allow_multiple_correct_answers: bool = field(
+        default_factory=lambda: _env_bool("U7_ALLOW_MULTIPLE_CORRECT", False)
+    )
+    require_verified_answer_key_for_ready: bool = field(
+        default_factory=lambda: _env_bool("U7_REQUIRE_VERIFIED_ANSWER_KEY", True)
+    )
     strict_hindi_null_for_english_section: bool = field(
         default_factory=lambda: _env_bool("U7_STRICT_HINDI_NULL_Q76_100", True)
     )
@@ -192,7 +218,10 @@ class QualityPolicyConfig:
 
 @dataclass
 class PathConfig:
-    """Filesystem path configuration with Windows and POSIX cross-compatibility."""
+    """
+    Filesystem path configuration with Windows and POSIX cross-compatibility.
+    Target Windows Integration Destination: D:\\SSC_PYQ_PDFs\\pyq_pipeline\\
+    """
 
     source_pdf_dir: Path = field(
         default_factory=lambda: Path(
@@ -240,16 +269,22 @@ class PathConfig:
 @dataclass
 class SchemaAdapterConfig:
     """
-    Configurable mapping for U7 Academy's authoritative FullTest.js backend schema.
-    Allows Antigravity to bind exact field keys after inspecting the live backend
-    without rewriting core formatter logic.
+    Configurable mapping for U7 Academy's authoritative FullTest.js backend schema
+    and Flutter FormattedText widget.
+    Note: Until Antigravity inspects the local FullTest.js and Flutter source files on
+    the user's Windows system, `backend_schema_verified` defaults to False (PENDING_LOCAL_INTEGRATION).
     """
 
+    backend_schema_verified: bool = field(
+        default_factory=lambda: _env_bool("U7_BACKEND_SCHEMA_VERIFIED", False)
+    )
     root_questions_key: str = "questions"
     root_sections_key: str = "sections"
     root_metadata_key: str = "examMetadata"
     question_id_field: str = "questionId"
     question_number_field: str = "questionNumber"
+    original_number_field: str = "originalQuestionNumber"
+    original_label_field: str = "originalNumberLabel"
     section_id_field: str = "sectionId"
     section_name_field: str = "sectionName"
     text_en_field: str = "text"
@@ -270,7 +305,11 @@ class SchemaAdapterConfig:
     traceability_field: str = "sourceTrace"
     verification_status_field: str = "verificationStatus"
 
-    # Formatting markers compatible with U7 Flutter client
+    # Formatting markers compatible with U7 Flutter FormattedText client.
+    # Supports "bracket" ([bold:text], [underline:text], /text/) or "delimiter" (**text**, __text__, /text/)
+    flutter_format_style: str = field(
+        default_factory=lambda: os.environ.get("U7_FLUTTER_FORMAT_STYLE", "bracket")
+    )
     flutter_bold_marker: str = "bold"
     flutter_underline_marker: str = "underline"
     flutter_strike_prefix: str = "/"

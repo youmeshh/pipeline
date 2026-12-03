@@ -5,6 +5,11 @@ Core Extraction, Parsing, Verification & Quality Control Package (`core/__init__
 
 from .answer_key_verifier import AnswerKeyVerifier
 from .diagram_extractor import DiagramExtractor
+from .hybrid_router import (
+    HybridExtractionRouter,
+    HybridRouteType,
+    QuestionRoutingDecision,
+)
 from .layout_analyzer import LayoutAnalyzer, PageRegionBlock
 from .math_extractor import MathExtractor
 from .ocr_engine import ModularOCREngine, OCRCapabilityReport, OCRLineResult
@@ -24,6 +29,8 @@ from .text_extractor import TextExtractor
 __all__ = [
     "AnswerKeyVerifier",
     "DiagramExtractor",
+    "HybridExtractionRouter",
+    "HybridRouteType",
     "LayoutAnalyzer",
     "MathExtractor",
     "ModularOCREngine",
@@ -35,6 +42,7 @@ __all__ = [
     "PageRegionBlock",
     "PassageParser",
     "QuestionParser",
+    "QuestionRoutingDecision",
     "ReportGenerator",
     "RichTextDetector",
     "SanitizerFormatter",

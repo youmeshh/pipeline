@@ -1,18 +1,13 @@
 """
 9-Layer Zero-Tolerance Quality Gate (`core/quality_gate.py`)
-Implements the 9 independent validation layers required by the U7 Academy specification:
-Layer 1: Extraction completeness.
-Layer 2: Text and option verification.
-Layer 3: Mathematical verification.
-Layer 4: Diagram verification.
-Layer 5: Rich-text verification.
-Layer 6: Answer-key verification.
-Layer 7: Schema verification.
-Layer 8: Duplicate and sequence verification.
-Layer 9: Final publishing gate.
-
-A shift reaches `READY` if and only if all 9 mandatory layers pass with 0 unresolved errors.
-Otherwise the entire shift remains `BLOCKED`.
+Upgraded to address Defect C (Hardcoded Question Count & Numbering) & Defect G (Genuine Zero-Tolerance Quality Gate):
+- Does NOT assume every shift has 100 questions or 25 questions per section.
+- Supports dynamic expected question count inference from source evidence when `expected_total_questions` is `None`,
+  while also supporting explicit shift expectations (e.g., 25, 50, 60, 100, 200).
+- Validates both normalized sequential CBT numbering (`1..N`) AND original PDF numbering sequence continuity
+  (e.g., `Q201..Q300` or `Q2101..Q2200`), detecting any gaps in the original numbering range.
+- Tamper-proof verification: always executes `self.verification_engine.verify_question(q)` freshly on every question
+  so simulated results, manually altered status labels, or AI confidence scores can NEVER bypass the gate.
 """
 
 from __future__ import annotations
@@ -47,18 +42,72 @@ class ZeroToleranceQualityGate:
             self.config
         )
 
+    @staticmethod
+    def infer_expected_question_sequence(
+        questions: List[ExtractedQuestion],
+        expected_total_questions: Optional[int] = None,
+    ) -> Tuple[int, List[int], List[int]]:
+        """
+        Determine `(resolved_expected_count, missing_cbt_numbers, missing_original_numbers)`
+        from source evidence without assuming a fixed 100-question paper.
+        - If `questions` carry non-1-based `original_question_number` (e.g., `201..300` or `2101..2200`),
+          detects any gaps between `min(orig_nums)` and `max(orig_nums)`.
+        - If `expected_total_questions` is `None`, derives expected total from the span of
+          `original_question_number` (or `1..max(question_number)`).
+        """
+        if not questions:
+            exp = expected_total_questions if expected_total_questions is not None else 1
+            return exp, list(range(1, exp + 1)), []
+
+        cbt_nums = sorted({q.question_number for q in questions})
+        orig_nums = sorted(
+            {
+                q.original_question_number
+                for q in questions
+                if q.original_question_number is not None and q.original_question_number >= 1
+            }
+        )
+
+        missing_orig_nums: List[int] = []
+        inferred_from_orig_span = 0
+        if len(orig_nums) >= 2:
+            min_orig = orig_nums[0]
+            max_orig = orig_nums[-1]
+            span_len = max_orig - min_orig + 1
+            # Only treat as contiguous span if reasonable (<= 500 questions in a shift)
+            if 1 <= span_len <= 500:
+                inferred_from_orig_span = span_len
+                expected_orig_set = set(range(min_orig, max_orig + 1))
+                missing_orig_nums = sorted(expected_orig_set - set(orig_nums))
+
+        if expected_total_questions is not None:
+            resolved_expected = expected_total_questions
+        else:
+            max_cbt = max(cbt_nums) if cbt_nums else len(questions)
+            resolved_expected = max(len(questions), max_cbt, inferred_from_orig_span)
+
+        expected_cbt_set = set(range(1, resolved_expected + 1))
+        missing_cbt_nums = sorted(expected_cbt_set - set(cbt_nums))
+
+        return resolved_expected, missing_cbt_nums, missing_orig_nums
+
     def evaluate_shift(
         self,
         questions: List[ExtractedQuestion],
         source_filename: str,
         source_sha256: str,
-        expected_total_questions: int = 100,
+        expected_total_questions: Optional[int] = None,
         schema_validation_errors: Optional[List[str]] = None,
     ) -> Tuple[List[QuestionVerificationResult], ShiftQualityReport]:
         """
         Verify every question across all 9 layers and return
         `(per_question_results, shift_quality_report)`.
         """
+        resolved_expected, missing_nums, missing_orig_nums = (
+            self.infer_expected_question_sequence(questions, expected_total_questions)
+        )
+
+        # Freshly run SourceVerificationEngine on every question (prevents any status tampering)
         per_q_results: List[QuestionVerificationResult] = [
             self.verification_engine.verify_question(q) for q in questions
         ]
@@ -66,18 +115,29 @@ class ZeroToleranceQualityGate:
             q.question_number: q for q in questions
         }
 
-        # Check for duplicate question numbers or duplicate question stem texts
+        # Check for duplicate question numbers, duplicate original numbers, or duplicate question stems
         num_counts = Counter(q.question_number for q in questions)
+        orig_counts = Counter(
+            q.original_question_number
+            for q in questions
+            if q.original_question_number is not None
+        )
         stem_counts = Counter(
             q.text_en.strip().lower() for q in questions if q.text_en.strip()
         )
 
         for res in per_q_results:
             q = q_by_num[res.question_number]
-            if num_counts[res.question_number] > 1 or (
+            has_dup_cbt = num_counts[res.question_number] > 1
+            has_dup_orig = (
+                q.original_question_number is not None
+                and orig_counts[q.original_question_number] > 1
+            )
+            has_dup_stem = bool(
                 q.text_en.strip()
                 and stem_counts[q.text_en.strip().lower()] > 1
-            ):
+            )
+            if has_dup_cbt or has_dup_orig or has_dup_stem:
                 res.status = VerificationStatus.DUPLICATE
                 res.blocking_errors.append(
                     f"Duplicate question number or duplicate stem text detected for Q{res.question_number}."
@@ -87,15 +147,18 @@ class ZeroToleranceQualityGate:
         shift_layers: List[LayerValidationResult] = []
 
         # Layer 1: Extraction completeness
-        expected_nums = set(range(1, expected_total_questions + 1))
-        actual_nums = {q.question_number for q in questions}
-        missing_nums = sorted(expected_nums - actual_nums)
-        l1_issues = (
-            [f"Missing question numbers: {missing_nums}"] if missing_nums else []
-        )
-        if len(questions) != expected_total_questions:
+        l1_issues: List[str] = []
+        if not questions:
+            l1_issues.append("Zero questions extracted from source document.")
+        if missing_nums:
+            l1_issues.append(f"Missing normalized question numbers: {missing_nums}")
+        if missing_orig_nums:
             l1_issues.append(
-                f"Expected {expected_total_questions} questions, extracted {len(questions)}."
+                f"Missing original PDF question numbers in sequence: {missing_orig_nums}"
+            )
+        if len(questions) != resolved_expected:
+            l1_issues.append(
+                f"Expected {resolved_expected} questions, extracted {len(questions)}."
             )
         shift_layers.append(
             LayerValidationResult(
@@ -109,9 +172,9 @@ class ZeroToleranceQualityGate:
                 ),
                 issues=l1_issues,
                 metrics={
-                    "expected_count": expected_total_questions,
+                    "expected_count": resolved_expected,
                     "extracted_count": len(questions),
-                    "missing_count": len(missing_nums),
+                    "missing_count": max(len(missing_nums), len(missing_orig_nums)),
                 },
             )
         )
@@ -122,7 +185,14 @@ class ZeroToleranceQualityGate:
             for r in per_q_results
             for c in r.comparisons
             if c.field_name
-            in ("question_text_en", "options_A_B_C_D", "english_section_hindi_null_rule")
+            in (
+                "source_traceability_and_coordinates",
+                "question_text_en",
+                "multi_source_cross_verification",
+                "options_A_B_C_D",
+                "english_section_hindi_null_rule",
+                "passage_text",
+            )
             and not c.matches
         ]
         shift_layers.append(
@@ -258,6 +328,19 @@ class ZeroToleranceQualityGate:
         sorted_nums = [q.question_number for q in questions]
         if sorted_nums != sorted(sorted_nums):
             l8_issues.append("Questions are not ordered in strictly ascending sequence.")
+        orig_seq = [
+            q.original_question_number
+            for q in questions
+            if q.original_question_number is not None
+        ]
+        if orig_seq and orig_seq != sorted(orig_seq):
+            l8_issues.append(
+                "Original PDF question numbers are out of ascending reading order."
+            )
+        if missing_orig_nums:
+            l8_issues.append(
+                f"Sequence gap detected in original PDF question numbers: {missing_orig_nums}"
+            )
         shift_layers.append(
             LayerValidationResult(
                 layer_number=8,
@@ -273,11 +356,12 @@ class ZeroToleranceQualityGate:
         )
 
         # Tally per-question statuses
+        total_missing = max(len(missing_nums), len(missing_orig_nums))
         status_counts: Dict[str, int] = {
             VerificationStatus.VERIFIED.value: 0,
             VerificationStatus.MISMATCH.value: 0,
             VerificationStatus.NEEDS_REVIEW.value: 0,
-            VerificationStatus.MISSING.value: len(missing_nums),
+            VerificationStatus.MISSING.value: total_missing,
             VerificationStatus.DUPLICATE.value: 0,
             VerificationStatus.FAILED.value: 0,
         }
@@ -294,9 +378,10 @@ class ZeroToleranceQualityGate:
         # Layer 9: Final publishing gate
         all_prior_layers_passed = all(layer.passed for layer in shift_layers)
         all_questions_verified = (
-            status_counts[VerificationStatus.VERIFIED.value] == expected_total_questions
+            len(questions) > 0
+            and status_counts[VerificationStatus.VERIFIED.value] == resolved_expected
             and len(unresolved_q_nums) == 0
-            and len(missing_nums) == 0
+            and total_missing == 0
         )
         gate_passed = all_prior_layers_passed and all_questions_verified
 
@@ -304,8 +389,8 @@ class ZeroToleranceQualityGate:
         if not gate_passed:
             l9_issues.append(
                 f"Zero-Tolerance Publishing Gate BLOCKED: "
-                f"{status_counts[VerificationStatus.VERIFIED.value]}/{expected_total_questions} VERIFIED, "
-                f"{len(unresolved_q_nums)} unresolved, {len(missing_nums)} missing."
+                f"{status_counts[VerificationStatus.VERIFIED.value]}/{resolved_expected} VERIFIED, "
+                f"{len(unresolved_q_nums)} unresolved, {total_missing} missing."
             )
 
         shift_layers.append(
@@ -331,7 +416,7 @@ class ZeroToleranceQualityGate:
             and q.question_bbox.is_valid()
         )
         coverage_pct = (
-            (len(questions) / max(1, expected_total_questions)) * 100.0
+            (len(questions) / max(1, resolved_expected)) * 100.0
         )
         trace_pct = (
             (traceable_count / max(1, len(questions))) * 100.0 if questions else 0.0
@@ -344,7 +429,7 @@ class ZeroToleranceQualityGate:
         report = ShiftQualityReport(
             source_filename=source_filename,
             source_sha256=source_sha256,
-            expected_total_questions=expected_total_questions,
+            expected_total_questions=resolved_expected,
             extracted_total_questions=len(questions),
             publish_status=(
                 ShiftPublishStatus.READY
@@ -354,7 +439,9 @@ class ZeroToleranceQualityGate:
             status_counts=status_counts,
             shift_layer_results=shift_layers,
             blocking_reasons=blocking_reasons,
-            unresolved_question_numbers=sorted(set(unresolved_q_nums + missing_nums)),
+            unresolved_question_numbers=sorted(
+                set(unresolved_q_nums + missing_nums)
+            ),
             self_corrected_question_numbers=sorted(self_corrected_q_nums),
             source_coverage_percent=coverage_pct,
             traceability_percent=trace_pct,

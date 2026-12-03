@@ -1,6 +1,6 @@
 """
 U7 Academy CBT Schema Validator (`formatters/schema_validator.py`)
-Validates formatted CBT JSON payloads against all known U7 Academy constraints:
+Upgraded to address Defect C, Defect D, and Defect H:
 - Root-level `questions` list and root-level `sections` metadata list.
 - Strictly forbids nested `sections[].questions`.
 - Enforces character length limits:
@@ -8,9 +8,9 @@ Validates formatted CBT JSON payloads against all known U7 Academy constraints:
   • Option text <= 1,000 chars
   • Explanation <= 5,000 chars
 - Enforces zero LaTeX markup and zero HTML `<u>` tags.
-- Enforces English Comprehension (`SEC_4_ENGLISH` / `ENGLISH_ONLY`) `textHi: null` rule.
-- Validates that every question has 4 distinct options (A, B, C, D) and 1 correct option
-  (unless explicit official multi-correct flag is set).
+- Enforces English Comprehension (`SEC_4_ENGLISH` / `ENGLISH_ONLY`) `textHi: null` rule without assuming Q76-Q100.
+- Supports configurable option counts (`min_options_per_question..max_options_per_question`, `A..F`)
+  and configurable multiple correct answers (`allow_multiple_correct_answers`).
 """
 
 from __future__ import annotations
@@ -24,7 +24,8 @@ from config import PipelineConfig
 LATEX_CHECK_RE = re.compile(
     r"\\(?:frac|sqrt|times|div|alpha|beta|theta|pi|angle|triangle|cong|leq|geq|neq|pm)\b|\$\$"
 )
-HTML_UNDERLINE_CHECK_RE = re.compile(r"</?(?:u|b|i|s|strike)\b[^>]*>", re.IGNORECASE)
+HTML_UNDERLINE_CHECK_RE = re.compile(r"</?(?:u|b|i|s|strike|ins|del)\b[^>]*>", re.IGNORECASE)
+EXPECTED_OPTION_ID_SEQ = ["A", "B", "C", "D", "E", "F"]
 
 
 @dataclass
@@ -36,6 +37,7 @@ class SchemaValidationOutcome:
     warnings: List[str] = field(default_factory=list)
     checked_question_count: int = 0
     checked_section_count: int = 0
+    backend_schema_integration_status: str = "PENDING_LOCAL_INTEGRATION"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -43,9 +45,8 @@ class SchemaValidationOutcome:
 
 class SchemaValidator:
     """
-    Validates formatted U7 CBT payloads (compatible with Python 3.10+ with or without
-    Pydantic installed, using Pydantic v2 models when available and deterministic
-    structural checks always).
+    Validates formatted U7 CBT payloads against configurable option counts,
+    multi-correct rules, zero-LaTeX, zero-HTML-underline, and character limits.
     """
 
     def __init__(self, config: Optional[PipelineConfig] = None) -> None:
@@ -60,9 +61,23 @@ class SchemaValidator:
         warnings: List[str] = []
         ad = self.adapter
 
+        integration_status = (
+            "VERIFIED"
+            if ad.backend_schema_verified
+            else "PENDING_LOCAL_INTEGRATION"
+        )
+        if not ad.backend_schema_verified:
+            warnings.append(
+                "Backend schema status is PENDING_LOCAL_INTEGRATION: Antigravity must verify exact FullTest.js "
+                "and Flutter FormattedText bindings on the local machine before production publishing."
+            )
+
         if not isinstance(payload, dict):
             return SchemaValidationOutcome(
-                is_valid=False, errors=["Root payload must be a JSON object (dict)."]
+                is_valid=False,
+                errors=["Root payload must be a JSON object (dict)."],
+                warnings=warnings,
+                backend_schema_integration_status=integration_status,
             )
 
         # 1. Check root keys
@@ -92,6 +107,9 @@ class SchemaValidator:
                     "Questions must reside strictly in the root-level 'questions' array."
                 )
 
+        min_opts = self.quality.min_options_per_question
+        max_opts = self.quality.max_options_per_question
+
         # 3. Validate every question in root `questions[]`
         for q_idx, q in enumerate(questions):
             if not isinstance(q, dict):
@@ -100,6 +118,7 @@ class SchemaValidator:
 
             q_num = q.get(ad.question_number_field, q_idx + 1)
             sec_id = str(q.get(ad.section_id_field, ""))
+            sec_name = str(q.get(ad.section_name_field, ""))
             lang_mode = str(q.get("languageMode", ""))
             text_en = q.get(ad.text_en_field)
             text_hi = q.get(ad.text_hi_field)
@@ -121,15 +140,13 @@ class SchemaValidator:
                         f"Q{q_num}: Forbidden HTML tag (e.g. <u>) found in '{ad.text_en_field}'."
                     )
 
-            # Check English Comprehension Hindi-null rule
+            # Check English Comprehension Hindi-null rule (independent of hardcoded Q76-Q100)
             is_english_section = (
                 lang_mode == "ENGLISH_ONLY"
                 or sec_id == "SEC_4_ENGLISH"
                 or (
                     self.quality.strict_hindi_null_for_english_section
-                    and isinstance(q_num, int)
-                    and 76 <= q_num <= 100
-                    and "english" in str(q.get(ad.section_name_field, "")).lower()
+                    and "english" in sec_name.lower()
                 )
             )
 
@@ -160,10 +177,11 @@ class SchemaValidator:
                         f"Q{q_num}: '{exp_label}' length ({len(exp_val)}) exceeds limit ({self.quality.max_explanation_length})."
                     )
 
-            # Check options
-            if not isinstance(options, list) or len(options) != 4:
+            # Check options (variable count within configured min..max bounds)
+            if not isinstance(options, list) or not (min_opts <= len(options) <= max_opts):
                 errors.append(
-                    f"Q{q_num}: Must have exactly 4 options (found {len(options) if isinstance(options, list) else 0})."
+                    f"Q{q_num}: Must have between {min_opts} and {max_opts} options "
+                    f"(found {len(options) if isinstance(options, list) else 0})."
                 )
                 continue
 
@@ -200,14 +218,22 @@ class SchemaValidator:
                         f"Q{q_num} Option {oid}: English Comprehension option must have '{ad.option_text_hi_field}': null."
                     )
 
-            if opt_ids != ["A", "B", "C", "D"]:
+            expected_ids = EXPECTED_OPTION_ID_SEQ[: len(options)]
+            if opt_ids != expected_ids:
                 errors.append(
-                    f"Q{q_num}: Option IDs must be ['A', 'B', 'C', 'D'], got {opt_ids}."
+                    f"Q{q_num}: Option IDs must be {expected_ids}, got {opt_ids}."
                 )
-            if correct_count != 1:
-                errors.append(
-                    f"Q{q_num}: Exactly 1 option must have isCorrect=True (found {correct_count})."
-                )
+
+            if self.quality.allow_multiple_correct_answers:
+                if correct_count < 1:
+                    errors.append(
+                        f"Q{q_num}: At least 1 option must have isCorrect=True (found {correct_count})."
+                    )
+            else:
+                if correct_count != 1:
+                    errors.append(
+                        f"Q{q_num}: Exactly 1 option must have isCorrect=True (found {correct_count})."
+                    )
 
             # Check visual question SVG parity if SVG options are provided
             is_vis = bool(q.get(ad.is_visual_field, False))
@@ -221,9 +247,9 @@ class SchemaValidator:
                         f"Q{q_num}: Marked isVisual=True but has neither svgQuestion nor diagramReferences."
                     )
                 if svg_opts is not None:
-                    if not isinstance(svg_opts, list) or len(svg_opts) != 4:
+                    if not isinstance(svg_opts, list) or len(svg_opts) != len(options):
                         errors.append(
-                            f"Q{q_num}: svgOptions must be an array of 4 clean SVG strings when present."
+                            f"Q{q_num}: svgOptions must be an array of {len(options)} clean SVG strings matching option count."
                         )
 
         return SchemaValidationOutcome(
@@ -232,4 +258,5 @@ class SchemaValidator:
             warnings=warnings,
             checked_question_count=len(questions),
             checked_section_count=len(sections),
+            backend_schema_integration_status=integration_status,
         )

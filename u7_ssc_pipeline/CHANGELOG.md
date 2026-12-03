@@ -2,32 +2,29 @@
 
 All notable changes to this codebase are documented in this file.
 
+## [2.0.0] - 2026-11-27
+
+### Fixed & Upgraded (Complete Audit & Defect Resolution A–I)
+- **Defect A — Dashboard Simulation Eliminated (`server.ts`, `src/App.tsx`, `pipeline.py`)**:
+  - Replaced hardcoded client-side status arrays with a real Express + Python backend bridge (`server.ts`) executing `python3 u7_ssc_pipeline/pipeline.py` via `/api/pipeline/*`.
+- **Defect B — Multi-Source Cross-Verification (`core/source_verification_engine.py`)**:
+  - Upgraded from basic `SequenceMatcher` similarity to a 12-dimension cross-verification engine validating coordinate bounding boxes, numeric token preservation, Native PDF vs Local OCR vs Gemini Vision consensus, option count/order/completeness, passage completeness, math symbols, visual diagram parity, rich formatting markers, original vs CBT numbering, and traceable answer keys.
+- **Defect C — Dynamic Question Count & Original Numbering (`core/layout_analyzer.py`, `core/quality_gate.py`, `core/sanitizer_formatter.py`, `formatters/u7_cbt_formatter.py`)**:
+  - Removed fixed 100-question and 25-question-per-section assumptions. Added support for non-1-indexed original PDF numbering (`Q201–Q300`, `Q2101–Q2200`) with sequence gap detection and distinct `originalQuestionNumber` / `questionNumber` fields.
+- **Defect D — Configurable Option Counts & Multi-Correct Answers (`core/option_parser.py`, `core/answer_key_verifier.py`, `formatters/schema_validator.py`, `src/utils/pipelineRules.ts`)**:
+  - Removed hardcoded 4-option (`A..D`) and 1-correct-option assumptions. Added configurable option count bounds (`2..6`, `A..F`) and `allow_multiple_correct_answers`.
+- **Defect E — Gemini Integration Caching, Cost Tracking & Fallback (`ai/gemini_adapter.py`, `ai/model_capability_detector.py`, `ai/vision_processor.py`, `ai/ai_manager.py`)**:
+  - Added SHA-256 request/response caching, USD cost estimation, automatic `fallback_model_id` retry, and primary multimodal crop extraction (`extract_question_primary_vision`).
+- **Defect F — Genuine Re-Extraction in Self-Correction (`core/self_correction_engine.py`)**:
+  - Upgraded retries to genuinely re-parse `raw_source_lines` with `OptionParser.split_question_and_options`, recover collapsed inline options, re-extract detached KaTeX math, or invoke Gemini Vision recovery.
+- **Defect G — Tamper-Proof 9-Layer Quality Gate (`core/quality_gate.py`)**:
+  - Added dynamic expected question count inference (`infer_expected_question_sequence`) and mandatory fresh re-verification of every question so altered status labels or AI confidence scores cannot bypass the gate.
+- **Defect H — Configurable Flutter Styles & Pending Schema Flag (`core/rich_text_detector.py`, `formatters/u7_cbt_formatter.py`)**:
+  - Added support for both `BRACKET_TAG` (`[bold:...]`, `[underline:...]`) and `SYMBOL_DELIMITED` (`**...**`, `__...__`) Flutter markers without HTML `<u>` tags, and explicit `backendSchemaIntegrationStatus: "PENDING_LOCAL_INTEGRATION"`.
+- **AI-First Hybrid Extraction Router (`core/hybrid_router.py`)**:
+  - Created `HybridExtractionRouter` classifying and routing questions across `EASY_DIGITAL_QUESTION`, `SCANNED_BILINGUAL_QUESTION`, `MATHEMATICAL_QUESTION`, `DIAGRAM_BASED_QUESTION`, and `AMBIGUOUS_BOUNDARY_QUESTION`.
+
 ## [1.0.0] - 2026-11-27
 
 ### Added
-- **Core Pipeline Architecture (`pipeline.py`, `config.py`)**:
-  - CPU-friendly, memory-guarded (`7.8 GB RAM` / `4 CPU cores` budget) page-by-page execution engine with deterministic SHA-256 checkpointing and safe resume.
-- **Universal PDF Extraction Engine (`core/`)**:
-  - `pdf_classifier.py`: Classifies pages and documents into `TEXT_BASED`, `SCANNED`, `IMAGE_ONLY`, or `HYBRID` by inspecting text streams, font spans, vector drawing counts, and image coverage ratios.
-  - `pdf_loader.py`: Resource-safe context manager wrapping PyMuPDF (`fitz`), `pdfplumber`, `pypdf`, and `pypdfium2` with per-page garbage collection and SHA-256 file hashing.
-  - `text_extractor.py`: Extracts text spans with bounding boxes, font flags, superscript/subscript offsets, and bilingual Hindi/English preservation.
-  - `ocr_engine.py`: Modular OCR adapter with automatic runtime capability detection for RapidOCR (`rapidocr_onnxruntime`), Tesseract (`pytesseract`), or graceful fallback when no OCR engine is installed.
-  - `layout_analyzer.py`: Reconstructs reading order, multi-column shifts, section headers, and question/option/passage bounding territories.
-  - `math_extractor.py`: Converts detached KaTeX/vector math glyphs, superscripts, fractions, radicals, and Greek/geometry symbols into strict Unicode (zero LaTeX markup), flagging ambiguous regions for review or selective AI inspection.
-  - `diagram_extractor.py`: Extracts embedded raster images and renders vector drawing clusters (including matrix grids, Venn diagrams, figure series) with strict question-to-diagram coordinate linking.
-  - `rich_text_detector.py`: Detects bold, underline, strike-through, and fill-in-the-blank spans and converts them into U7 Flutter-compatible markers (`bold`, `underline`, `/strike/`, `_____`) without HTML `<u>` tags.
-  - `question_parser.py`, `option_parser.py`, `passage_parser.py`: Parses bilingual and English Comprehension questions, multi-line options (A/B/C/D or 1/2/3/4), and shared reading passages/tables.
-  - `sanitizer_formatter.py`: Purges all LaTeX commands (`$`, `\frac`, `\sqrt`, `\times`), normalizes Unicode symbols (`√`, `÷`, `×`, `−`, `²`, `³`, `°`, `∠`, `≅`, `π`, `θ`), and enforces the English Comprehension (`Q76–Q100`) Hindi-null governance rule.
-- **Selective Google Gemini API Layer (`ai/`)**:
-  - `gemini_adapter.py`, `ai_manager.py`, `vision_processor.py`, `model_capability_detector.py`, and `prompt_templates/`: Configurable model ID via environment variables, rate-limit backoff, token usage tracking, offline/disabled AI mode, and strict rule that AI outputs require source verification before becoming `VERIFIED`.
-- **Verification, Self-Correction & Zero-Tolerance Quality Gate (`core/`)**:
-  - `source_verification_engine.py`: Compares extracted questions, options, passages, math, diagrams, formatting, and numbering against original PDF evidence and coordinates.
-  - `self_correction_engine.py`: Bounded autonomous retry loop switching extraction strategies (e.g., `pymupdf_spans` -> `pdfplumber_layout` -> `crop_ocr` -> `gemini_vision_assist`) with full before/after audit records.
-  - `answer_key_verifier.py`: Independent answer key parser and cross-verifier that rejects untraceable or AI-guessed answers.
-  - `quality_gate.py`: 9-layer Zero-Tolerance Quality Control engine enforcing `READY` vs `BLOCKED` shift status.
-- **U7 Academy CBT Formatter & Schema Validator (`formatters/`)**:
-  - `u7_cbt_formatter.py` & `schema_validator.py`: Produces flat root-level `questions[]` and metadata-only `sections[]`, enforcing character limits (`20,000` question, `1,000` option, `5,000` explanation) and configurable field mapping for `FullTest.js`.
-- **Error Learning Database & Reporting (`database/`, `reporting/`)**:
-  - SQLite + JSON storage (`error_database.json`, `pdf_compatibility.json`, `correction_history.json`, `extraction_methods.json`) and side-by-side HTML, JSON, and CSV verification reports.
-- **Comprehensive Test Suite (`tests/`)**:
-  - Unit, integration, quality-gate, and regression tests covering the `01 October 2026 Tier-1 Shift 1` pilot findings (`76 VERIFIED`, `15 MISMATCH`, `9 NEEDS_REVIEW`).
+- Initial modular Python 3.10+ PDF-to-CBT automation pipeline (`core/`, `ai/`, `models/`, `formatters/`, `database/`, `reporting/`, `scripts/`, `tests/`, `docs/`).

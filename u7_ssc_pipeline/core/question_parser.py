@@ -172,7 +172,10 @@ class QuestionParser:
         question = ExtractedQuestion(
             question_id=f"{source_sha256[:10]}_Q{question_number:03d}",
             question_number=question_number,
+            original_question_number=block.original_question_number or question_number,
             original_number_label=block.original_number_label or f"Q.{question_number}",
+            reading_order_index=block.reading_order_index or question_number,
+            expected_option_count=len(options) if len(options) >= 2 else 4,
             section_id=block.section_id,
             section_name=block.section_name,
             language_mode=(
@@ -184,6 +187,8 @@ class QuestionParser:
             text_en=math_en.normalized_text,
             raw_text_hi=None if force_en else raw_hi,
             text_hi=None if force_en else (math_hi.normalized_text if math_hi else None),
+            native_extracted_text=raw_en,
+            raw_source_lines=list(block.lines),
             passage=bound_passage,
             options=options,
             is_visual=is_visual,

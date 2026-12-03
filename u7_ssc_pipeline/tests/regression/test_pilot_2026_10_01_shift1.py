@@ -223,6 +223,61 @@ class TestPilot20261001Shift1Regressions(unittest.TestCase):
         self.assertEqual(post_report.status_counts[VerificationStatus.NEEDS_REVIEW.value], 9)
         self.assertEqual(post_report.publish_status, ShiftPublishStatus.BLOCKED)
 
+    def test_regression_4_real_raw_source_lines_option_reextraction(self) -> None:
+        """
+        Verify that SelfCorrectionEngine genuinely re-extracts missing options from raw_source_lines
+        rather than merely re-normalizing the existing broken question.
+        """
+        broken_q = _make_clean_test_question(12)
+        broken_q.raw_source_lines = [
+            "Which of the following is an alkali metal?",
+            "निम्नलिखित में से कौन एक क्षार धातु है?",
+            "(A) Calcium / कैल्शियम",
+            "(B) ✓ Sodium / सोडियम",
+            "(C) Aluminium / एल्युमिनियम",
+            "(D) Iron / लोहा",
+        ]
+        broken_q.raw_text_en = "Which of the following is an alkali metal?"
+        broken_q.text_en = "Which of the following is an alkali metal?"
+        broken_q.raw_text_hi = "निम्नलिखित में से कौन एक क्षार धातु है?"
+        broken_q.text_hi = "निम्नलिखित में से कौन एक क्षार धातु है?"
+        # Simulate broken initial parse that only extracted 2 options (A and B)
+        broken_q.options = broken_q.options[:2]
+        broken_q.expected_option_count = 4
+
+        initial_ver = self.verifier.verify_question(broken_q)
+        self.assertEqual(initial_ver.status, VerificationStatus.MISMATCH)
+
+        fixed_q, final_ver, corr_rec = self.self_correction.attempt_self_correction(
+            broken_q, initial_ver
+        )
+        self.assertEqual(final_ver.status, VerificationStatus.VERIFIED)
+        self.assertTrue(corr_rec.accepted_correction)
+        self.assertEqual(len(fixed_q.options), 4)
+        self.assertEqual(fixed_q.options[1].text_en, "Sodium")
+        self.assertEqual(fixed_q.options[1].text_hi, "सोडियम")
+        self.assertTrue(fixed_q.options[1].is_correct)
+
+    def test_regression_5_multi_source_disagreement_and_numeric_preservation(self) -> None:
+        """
+        Verify that SourceVerificationEngine flags disagreement between native/OCR/Gemini Vision
+        channels and blocks questions where numeric values were altered despite high text similarity.
+        """
+        q = _make_clean_test_question(5)
+        q.raw_text_en = "If a train travels 120 km in 2 hours, find its average speed."
+        q.text_en = "If a train travels 180 km in 2 hours, find its average speed."  # Altered 120 -> 180
+        ver = self.verifier.verify_question(q)
+        self.assertEqual(ver.status, VerificationStatus.MISMATCH)
+        self.assertTrue(any("numeric" in err.lower() for err in ver.blocking_errors))
+
+        # Test multi-source disagreement warning
+        q2 = _make_clean_test_question(6)
+        q2.native_extracted_text = "Find the value of 24 × 5."
+        q2.ocr_extracted_text = "Find the value of 34 × 5."  # OCR misread 24 as 34
+        ver2 = self.verifier.verify_question(q2)
+        self.assertEqual(ver2.status, VerificationStatus.NEEDS_REVIEW)
+
 
 if __name__ == "__main__":
     unittest.main()
+

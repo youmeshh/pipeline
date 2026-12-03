@@ -1,22 +1,20 @@
 """
 U7 Academy CBT Formatter (`formatters/u7_cbt_formatter.py`)
-Implements all known constraints from the U7 Academy `FullTest.js` backend audit:
+Upgraded to address Defect C, Defect D, and Defect H:
 - Questions are stored in the root-level `questions` array.
 - `sections` contain metadata only; NEVER create nested `sections[].questions`.
+- Preserves both `questionNumber` (`1..N`) and `originalQuestionNumber` / `originalNumberLabel` (`Q201..Q300`, `Q2101..Q2200`).
 - Question text maximum: 20,000 characters.
 - Option text maximum: 1,000 characters.
 - Explanation maximum: 5,000 characters.
 - Use Unicode; do NOT use LaTeX markup.
-- English-only Q76–Q100 (or English Comprehension section) must follow the Hindi-field null rule.
+- English Comprehension section (`SEC_4_ENGLISH` / `ENGLISH_ONLY`) must follow the Hindi-field null rule regardless of question numbering.
 - Do not silently copy English text into Hindi fields.
 - Do not assume every shift has 100 questions or every section has 25 questions.
-- Flutter formatting compatibility:
-  • Bold: `bold`
-  • Underline: `underline`
-  • Strike-through: `/strike/`
-  • Never generate HTML underline tags (`<u>`).
-- Configurable schema field mapping via `SchemaAdapterConfig` so Antigravity can map to the
-  exact `FullTest.js` schema after inspecting the live backend repository.
+- Configurable Flutter formatting compatibility (`flutter_format_style`: `BRACKET_TAG` or `SYMBOL_DELIMITED`)
+  with zero HTML underline tags (`<u>`).
+- Explicitly records `backendSchemaIntegrationStatus` (`"VERIFIED"` vs `"PENDING_LOCAL_INTEGRATION"`)
+  so Antigravity knows whether `FullTest.js` and Flutter `FormattedText` have been locally bound.
 """
 
 from __future__ import annotations
@@ -112,7 +110,10 @@ class U7CBTFormatter:
         payload: Dict[str, Any] = {
             ad.question_id_field: question.question_id,
             ad.question_number_field: question.question_number,
-            "originalNumberLabel": question.original_number_label,
+            ad.original_number_field: (
+                question.original_question_number or question.question_number
+            ),
+            ad.original_label_field: question.original_number_label,
             ad.section_id_field: question.section_id,
             ad.section_name_field: question.section_name,
             "languageMode": question.language_mode.value,
@@ -140,6 +141,7 @@ class U7CBTFormatter:
                 "sourceFilename": question.source_filename,
                 "sourceSha256": question.source_sha256,
                 "sourcePage": question.source_page,
+                "readingOrderIndex": question.reading_order_index,
                 "questionBbox": (
                     question.question_bbox.to_dict()
                     if question.question_bbox
@@ -181,6 +183,12 @@ class U7CBTFormatter:
             for q in questions
         ]
 
+        integration_status = (
+            "VERIFIED"
+            if ad.backend_schema_verified
+            else "PENDING_LOCAL_INTEGRATION"
+        )
+
         return {
             ad.root_metadata_key: {
                 "examName": doc_metadata.exam_name,
@@ -194,9 +202,13 @@ class U7CBTFormatter:
                 "totalQuestions": len(formatted_questions),
                 "totalSections": len(formatted_sections),
                 "publishStatus": publish_status,
+                "flutterFormatStyle": ad.flutter_format_style,
+                "backendSchemaVerified": ad.backend_schema_verified,
+                "backendSchemaIntegrationStatus": integration_status,
                 "schemaAdapterNote": (
-                    "Configurable U7 CBT Schema Adapter v1.0. "
-                    "Final FullTest.js field bindings must be verified by Antigravity against the local backend."
+                    "Configurable U7 CBT Schema Adapter v2.0 (AI-First Hybrid). "
+                    "Final FullTest.js field bindings and Flutter FormattedText parser compatibility "
+                    "must be verified by Antigravity against the local backend."
                 ),
             },
             ad.root_sections_key: formatted_sections,

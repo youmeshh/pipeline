@@ -1,10 +1,7 @@
 """
 Google Gemini API Model Capability Detector (`ai/model_capability_detector.py`)
-Important distinction:
-The internal model selected inside Google AI Studio UI is NOT automatically available
-to standalone Python scripts. Standalone scripts use the public Google GenAI SDK (`google-genai`)
-and standard Gemini API model identifiers (such as `gemini-2.5-flash` or `gemini-2.5-pro`)
-configured via `U7_GEMINI_MODEL`.
+Validates public Gemini API model identifiers, fallback model configuration,
+response caching, and SDK availability.
 """
 
 from __future__ import annotations
@@ -23,6 +20,9 @@ class ModelCapabilityReport:
     api_key_configured: bool = False
     ai_enabled: bool = True
     configured_model_id: str = "gemini-2.5-flash"
+    fallback_model_id: str = "gemini-2.5-pro"
+    verified_public_model: bool = True
+    response_cache_enabled: bool = True
     supports_vision_input: bool = True
     supports_structured_json: bool = True
     is_ready_for_calls: bool = False
@@ -46,6 +46,16 @@ class ModelCapabilityDetector:
         "argon",
     )
 
+    SUPPORTED_PUBLIC_MODEL_PREFIXES = (
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+        "gemini-2.0-flash",
+        "gemini-1.5-pro",
+        "gemini-1.5-flash",
+        "gemini-3-flash",
+        "gemini-3.1-pro",
+    )
+
     def __init__(self, config: Optional[PipelineConfig] = None) -> None:
         self.config = config or PipelineConfig()
 
@@ -56,6 +66,7 @@ class ModelCapabilityDetector:
         sdk_installed = False
         try:
             from google import genai  # noqa: F401  # type: ignore
+
             sdk_installed = True
         except ImportError:
             warnings.append(
@@ -63,13 +74,21 @@ class ModelCapabilityDetector:
             )
 
         model_lower = ai_cfg.model_id.lower()
+        verified_public = True
         for codename in self.NON_PUBLIC_INTERNAL_CODENAMES:
             if codename in model_lower:
+                verified_public = False
                 warnings.append(
                     f"Configured model '{ai_cfg.model_id}' references an internal AI Studio codename "
                     f"('{codename}') that may not be accessible via standalone public Gemini API keys. "
-                    "Use a supported public API model ID such as 'gemini-2.5-flash'."
+                    f"Fallback model '{ai_cfg.fallback_model_id}' will be used if unavailable."
                 )
+
+        if not any(model_lower.startswith(p) for p in self.SUPPORTED_PUBLIC_MODEL_PREFIXES):
+            warnings.append(
+                f"Configured model '{ai_cfg.model_id}' is not in the standard verified public Gemini model list; "
+                f"fallback model '{ai_cfg.fallback_model_id}' is configured as backup."
+            )
 
         if not ai_cfg.enable_ai:
             warnings.append("AI mode is explicitly disabled via U7_ENABLE_AI=false.")
@@ -83,6 +102,7 @@ class ModelCapabilityDetector:
             sdk_installed
             and ai_cfg.enable_ai
             and ai_cfg.is_configured
+            and verified_public
         )
 
         return ModelCapabilityReport(
@@ -90,6 +110,9 @@ class ModelCapabilityDetector:
             api_key_configured=ai_cfg.is_configured,
             ai_enabled=ai_cfg.enable_ai,
             configured_model_id=ai_cfg.model_id,
+            fallback_model_id=ai_cfg.fallback_model_id,
+            verified_public_model=verified_public,
+            response_cache_enabled=ai_cfg.enable_response_cache,
             supports_vision_input=True,
             supports_structured_json=True,
             is_ready_for_calls=is_ready,

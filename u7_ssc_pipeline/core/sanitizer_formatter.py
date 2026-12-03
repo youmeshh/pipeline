@@ -5,10 +5,11 @@ Enforces strict U7 Academy content rules:
    Purges any residual LaTeX tags ($, \\frac, \\sqrt, \\times, etc.) and normalizes
    exclusively to standard Unicode: √, ÷, ×, +, −, =, ², ³, ⁴, °, ∠, ≅, π, θ, α, β, %.
 2. SECTION-SPECIFIC LANGUAGE GOVERNANCE:
-   - Sections 1, 2, 3 (Reasoning, GA, Quant): Bilingual ("text" and "textHi").
-     Never silently copy English into Hindi fields.
-   - Section 4 (English Comprehension, or Q76-Q100 in standard 100Q shift):
-     MUST STRICTLY REMAIN IN ENGLISH. "textHi": None and all options "textHi": None.
+   - Bilingual sections (Reasoning, GA, Quant, Computer): Bilingual ("text" and "textHi").
+     Never silently copy English prose into Hindi fields.
+   - English Comprehension section (`SEC_4_ENGLISH` / `ENGLISH_ONLY`):
+     MUST STRICTLY REMAIN IN ENGLISH regardless of question numbering (supports 25Q, 45Q, 100Q, Q201+, etc.).
+     "textHi": None and all options "textHi": None.
 3. FLUTTER FORMATTING COMPATIBILITY:
    - Never generate HTML underline tags (`<u>...</u>`).
 """
@@ -38,7 +39,9 @@ class SanitizerFormatter:
     def __init__(self, config: Optional[PipelineConfig] = None) -> None:
         self.config = config or PipelineConfig()
         self.math_extractor = MathExtractor()
-        self.rich_detector = RichTextDetector()
+        self.rich_detector = RichTextDetector(
+            flutter_format_style=self.config.schema_adapter.flutter_format_style
+        )
 
     def sanitize_text(
         self, text: Optional[str]
@@ -59,7 +62,7 @@ class SanitizerFormatter:
             return "", warnings
 
         # 1. Convert HTML formatting tags (<b>, <u>, <s>) to Flutter markers
-        working, _ = self.rich_detector.convert_html_formatting_to_flutter(working)
+        working, detected_markers = self.rich_detector.convert_html_formatting_to_flutter(working)
 
         # 2. Strip any remaining disallowed raw HTML tags
         if HTML_TAG_STRIP_RE.search(working):
@@ -86,14 +89,14 @@ class SanitizerFormatter:
     ) -> ExtractedQuestion:
         """
         Apply all sanitization, Unicode math normalization, Flutter formatting,
-        and Section 4 English-only (`textHi = None`) rules to an `ExtractedQuestion`.
+        and English Comprehension (`textHi = None`) rules to an `ExtractedQuestion`.
+        Does NOT assume English Comprehension is fixed at Q76-Q100.
         """
         is_english_section = (
             question.language_mode == LanguageMode.ENGLISH_ONLY
             or "english" in question.section_name.lower()
             or (
                 self.config.quality.strict_hindi_null_for_english_section
-                and 76 <= question.question_number <= 100
                 and question.section_id == "SEC_4_ENGLISH"
             )
         )

@@ -1,6 +1,6 @@
 """
 Unit Tests for Universal PDF Classifier, Math Extractor, Rich Text Detector,
-and Option Parser (`tests/unit/test_core_extractors.py`).
+Layout Analyzer, and Option Parser (`tests/unit/test_core_extractors.py`).
 
 NOTE ON FIXTURES:
 Synthetic data structures in this file are used EXCLUSIVELY for isolated software unit
@@ -19,13 +19,15 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.diagram_extractor import DiagramExtractor
+from core.layout_analyzer import LayoutAnalyzer
 from core.math_extractor import MathExtractor
 from core.option_parser import OptionParser
 from core.pdf_classifier import PDFClassifier
+from core.question_parser import QuestionParser
 from core.rich_text_detector import RichTextDetector
 from core.sanitizer_formatter import SanitizerFormatter
 from core.text_extractor import ReconstructedLine, TextExtractor
-from models.extracted_question import BoundingBox, RichTextSpan
+from models.extracted_question import BoundingBox, LanguageMode, RichTextSpan
 from models.source_document import PDFCategory
 
 
@@ -38,8 +40,10 @@ class TestCoreExtractors(unittest.TestCase):
         self.option_parser = OptionParser(self.text_extractor, self.math_extractor)
         self.diagram_extractor = DiagramExtractor()
         self.sanitizer = SanitizerFormatter()
+        self.layout_analyzer = LayoutAnalyzer()
+        self.question_parser = QuestionParser()
 
-    def test_pdf_classifier_categories(self) -> None:
+    def test_pdf_classifier_categories_including_corrupted_and_notice(self) -> None:
         # 1. Text-based page
         text_cls = self.classifier.classify_page_metrics(
             page_number=1,
@@ -51,7 +55,7 @@ class TestCoreExtractors(unittest.TestCase):
             vector_drawing_count=12,
             image_area_total=0.0,
             detected_fonts=["Arial", "Mangal"],
-            sample_text="Select the related word / संबंधित शब्द का चयन करें",
+            sample_text="Q.1 Select the related word / संबंधित शब्द का चयन करें (A) One (B) Two",
         )
         self.assertEqual(text_cls.category, PDFCategory.TEXT_BASED)
         self.assertTrue(text_cls.has_devanagari_unicode)
@@ -71,6 +75,9 @@ class TestCoreExtractors(unittest.TestCase):
             sample_text="",
         )
         self.assertEqual(scanned_cls.category, PDFCategory.SCANNED)
+        self.assertEqual(
+            scanned_cls.recommended_method, "ai_first_gemini_vision_plus_ocr"
+        )
 
         # 3. Hybrid page with KaTeX fonts
         hybrid_cls = self.classifier.classify_page_metrics(
@@ -83,11 +90,43 @@ class TestCoreExtractors(unittest.TestCase):
             vector_drawing_count=45,
             image_area_total=15000.0,
             detected_fonts=["TimesNewRoman", "KaTeX_Main-Regular"],
-            sample_text="Find x",
+            sample_text="Q.15 Find x (A) 1 (B) 2",
         )
         self.assertEqual(hybrid_cls.category, PDFCategory.HYBRID)
         self.assertTrue(hybrid_cls.has_katex_or_math_fonts)
-        self.assertEqual(hybrid_cls.recommended_method, "vector_math_reconstructor")
+        self.assertEqual(
+            hybrid_cls.recommended_method, "ai_first_hybrid_math_vision"
+        )
+
+        # 4. Corrupted or blank page
+        corrupted_cls = self.classifier.classify_page_metrics(
+            page_number=4,
+            width=595.0,
+            height=842.0,
+            char_count=0,
+            word_count=0,
+            image_count=0,
+            vector_drawing_count=0,
+            image_area_total=0.0,
+            detected_fonts=[],
+            sample_text="",
+        )
+        self.assertEqual(corrupted_cls.category, PDFCategory.CORRUPTED_OR_INCOMPLETE)
+
+        # 5. Notice or non-exam circular page
+        notice_cls = self.classifier.classify_page_metrics(
+            page_number=5,
+            width=595.0,
+            height=842.0,
+            char_count=650,
+            word_count=110,
+            image_count=0,
+            vector_drawing_count=2,
+            image_area_total=0.0,
+            detected_fonts=["Arial"],
+            sample_text="IMPORTANT NOTICE: Staff Selection Commission F.No. 3/1/2026-P&P-I Under Secretary to the Govt. of India.",
+        )
+        self.assertEqual(notice_cls.category, PDFCategory.NOTICE_OR_NON_EXAM)
 
     def test_math_extractor_unicode_and_zero_latex(self) -> None:
         raw_expr = r"If $\frac{x^2 + 1}{x^2} = 7 \times \sqrt{3}$ and $\angle ABC = 60^\circ$, find $\sin\theta + \pi \div 2$."
@@ -102,7 +141,6 @@ class TestCoreExtractors(unittest.TestCase):
         self.assertIn("sinθ + π ÷ 2", res.normalized_text)
 
     def test_detached_katex_superscript_span_reconstruction(self) -> None:
-        # Simulate detached KaTeX spans where exponent '2' is a smaller span raised vertically
         spans = [
             RichTextSpan(
                 text="x",
@@ -133,7 +171,7 @@ class TestCoreExtractors(unittest.TestCase):
         self.assertTrue(had_katex)
         self.assertEqual(reconstructed, "x² + y³")
 
-    def test_vector_underline_and_flutter_rich_text(self) -> None:
+    def test_vector_underline_and_flutter_rich_text_styles(self) -> None:
         spans = [
             RichTextSpan(
                 text="Select the synonym of",
@@ -145,7 +183,6 @@ class TestCoreExtractors(unittest.TestCase):
                 is_bold=True,
             ),
         ]
-        # Vector horizontal line right under "RESILIENT" at y=113.0
         h_lines = [BoundingBox(1, 164.0, 113.0, 231.0, 113.5)]
         updated = self.rich_detector.detect_vector_underlines_on_spans(spans, h_lines)
         self.assertTrue(updated[1].is_underlined)
@@ -155,6 +192,54 @@ class TestCoreExtractors(unittest.TestCase):
         self.assertIn("bold", markers)
         self.assertNotIn("<u>", formatted)
         self.assertIn("[bold:[underline:RESILIENT]]", formatted)
+
+        # Also test SYMBOL_DELIMITED Flutter style
+        sym_detector = RichTextDetector(flutter_format_style="SYMBOL_DELIMITED")
+        sym_text, sym_markers = sym_detector.convert_html_formatting_to_flutter(
+            "Identify the <u>underlined</u> and <b>bold</b> word."
+        )
+        self.assertIn("__underlined__", sym_text)
+        self.assertIn("**bold**", sym_text)
+        self.assertNotIn("<u>", sym_text)
+        self.assertEqual(set(sym_markers), {"underline", "bold"})
+
+    def test_non_1_indexed_original_question_numbers_and_5_options(self) -> None:
+        """
+        Verify that questions numbered Q.2101..Q.2102 and questions with 5 options (A..E)
+        preserve both original_question_number (2101, 2102) and normalized question_number (1, 2).
+        """
+        lines = [
+            ReconstructedLine(1, "Q.2101 Find the missing prime number: 2, 3, 5, 7, ?", BoundingBox(1, 40, 50, 480, 65)),
+            ReconstructedLine(1, "(A) 9", BoundingBox(1, 40, 75, 150, 90)),
+            ReconstructedLine(1, "(B) ✓ 11", BoundingBox(1, 40, 95, 150, 110)),
+            ReconstructedLine(1, "(C) 13", BoundingBox(1, 40, 115, 150, 130)),
+            ReconstructedLine(1, "(D) 15", BoundingBox(1, 40, 135, 150, 150)),
+            ReconstructedLine(1, "(E) 17", BoundingBox(1, 40, 155, 150, 170)),
+            ReconstructedLine(1, "Q.2102 Find 10 × 10.", BoundingBox(1, 40, 190, 480, 205)),
+            ReconstructedLine(1, "(A) ✓ 100", BoundingBox(1, 40, 215, 150, 230)),
+            ReconstructedLine(1, "(B) 200", BoundingBox(1, 40, 235, 150, 250)),
+            ReconstructedLine(1, "(C) 300", BoundingBox(1, 40, 255, 150, 270)),
+            ReconstructedLine(1, "(D) 400", BoundingBox(1, 40, 275, 150, 290)),
+        ]
+        blocks = self.layout_analyzer.segment_lines_into_blocks(
+            lines,
+            initial_section=("SEC_3_QUANT", "Quantitative Aptitude", LanguageMode.BILINGUAL_EN_HI),
+        )
+        questions = self.question_parser.parse_blocks_into_questions(
+            blocks=blocks,
+            source_filename="Compilation_2025.pdf",
+            source_sha256="d" * 64,
+        )
+        self.assertEqual(len(questions), 2)
+        self.assertEqual(questions[0].question_number, 1)
+        self.assertEqual(questions[0].original_question_number, 2101)
+        self.assertEqual(questions[0].original_number_label, "Q.2101")
+        self.assertEqual(len(questions[0].options), 5)
+        self.assertEqual([o.option_id for o in questions[0].options], ["A", "B", "C", "D", "E"])
+
+        self.assertEqual(questions[1].question_number, 2)
+        self.assertEqual(questions[1].original_question_number, 2102)
+        self.assertEqual(len(questions[1].options), 4)
 
 
 if __name__ == "__main__":

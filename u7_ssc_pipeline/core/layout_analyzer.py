@@ -53,7 +53,7 @@ SECTION_HEADER_PATTERNS = [
 ]
 
 QUESTION_START_RE = re.compile(
-    r"^\s*(?:Q\.?\s*(\d{1,3})|Question\s+No\.?\s*:?\s*(\d{1,3})|(\d{1,3})\s*[\.\)])\s*(.*)$",
+    r"^\s*(?:Q\.?\s*(\d{1,5})|Question\s+(?:No|ID)\.?\s*:?\s*(\d{1,5})|(\d{1,5})\s*[\.\)])\s*(.*)$",
     re.IGNORECASE,
 )
 
@@ -74,8 +74,10 @@ class PageRegionBlock:
     section_id: str = "SEC_1_REASONING"
     section_name: str = "General Intelligence and Reasoning"
     language_mode: LanguageMode = LanguageMode.BILINGUAL_EN_HI
-    question_number: Optional[int] = None
-    original_number_label: Optional[str] = None
+    question_number: Optional[int] = None  # Normalized sequential CBT number (1..N)
+    original_question_number: Optional[int] = None  # Printed source number (e.g., 201, 2105)
+    original_number_label: Optional[str] = None  # Printed source label (e.g., "Q.201")
+    reading_order_index: int = 0
 
     @property
     def raw_text(self) -> str:
@@ -86,6 +88,9 @@ class LayoutAnalyzer:
     """
     Segments ordered page lines into logical blocks (Section Headers, Shared Passages,
     and Question Territories) while handling single-column and two-column exam sheets.
+    Preserves original source numbering (e.g. Q201-Q300, Q2101-Q2200, or per-section Q1-Q25)
+    separately from normalized CBT sequential ordering (1..N), and NEVER hardcodes
+    25-question section boundaries unless explicitly configured.
     """
 
     def detect_section_from_text(
@@ -104,26 +109,6 @@ class LayoutAnalyzer:
                     return sec_id, sec_name, lang_mode
         return None
 
-    def infer_section_by_question_number(
-        self, question_number: int, active_section: Tuple[str, str, LanguageMode]
-    ) -> Tuple[str, str, LanguageMode]:
-        """
-        Fallback section inference for standard 100-question SSC CGL Tier-1 papers
-        when explicit section header banners are stripped or rasterized, while still
-        respecting explicitly detected section headers when present.
-        """
-        sec_id, sec_name, lang_mode = active_section
-        # Standard SSC CGL 4x25 boundaries if no explicit header overrode them
-        if 1 <= question_number <= 25 and sec_id == "SEC_1_REASONING":
-            return ("SEC_1_REASONING", "General Intelligence and Reasoning", LanguageMode.BILINGUAL_EN_HI)
-        if 26 <= question_number <= 50 and sec_id in ("SEC_1_REASONING", "SEC_2_GA"):
-            return ("SEC_2_GA", "General Awareness", LanguageMode.BILINGUAL_EN_HI)
-        if 51 <= question_number <= 75 and sec_id in ("SEC_1_REASONING", "SEC_2_GA", "SEC_3_QUANT"):
-            return ("SEC_3_QUANT", "Quantitative Aptitude", LanguageMode.BILINGUAL_EN_HI)
-        if 76 <= question_number <= 100:
-            return ("SEC_4_ENGLISH", "English Comprehension", LanguageMode.ENGLISH_ONLY)
-        return active_section
-
     def segment_lines_into_blocks(
         self,
         lines: List[ReconstructedLine],
@@ -136,11 +121,13 @@ class LayoutAnalyzer:
         """
         Partition ordered lines into `PageRegionBlock` objects representing section headers,
         reading comprehension passages, and self-contained question+option territories.
+        Maintains both `original_question_number` (from source label) and `question_number`
+        (normalized 1..N CBT sequence).
         """
         blocks: List[PageRegionBlock] = []
         active_sec = initial_section
         current_block: Optional[PageRegionBlock] = None
-        sequential_q_counter = 0
+        normalized_cbt_counter = 0
 
         for line in lines:
             txt = line.text.strip()
@@ -182,22 +169,12 @@ class LayoutAnalyzer:
                 )
                 continue
 
-            # 3. Check for Question Start
+            # 3. Check for Question Start (Supports Q.1..Q.100, Q.201..Q.300, Q.2101..Q.2200)
             q_match = QUESTION_START_RE.match(txt)
             if q_match:
                 raw_num_str = q_match.group(1) or q_match.group(2) or q_match.group(3)
-                parsed_num = int(raw_num_str)
-                # Note: SSC official response sheets sometimes restart numbering per section (Q.1..Q.25)
-                # or use continuous 1..100 numbering. Track both original label and sequential number.
-                sequential_q_counter += 1
-                effective_q_num = (
-                    parsed_num
-                    if parsed_num >= sequential_q_counter
-                    else sequential_q_counter
-                )
-                active_sec = self.infer_section_by_question_number(
-                    effective_q_num, active_sec
-                )
+                parsed_orig_num = int(raw_num_str)
+                normalized_cbt_counter += 1
 
                 if current_block is not None:
                     blocks.append(self._finalize_block_bbox(current_block))
@@ -210,8 +187,10 @@ class LayoutAnalyzer:
                     section_id=active_sec[0],
                     section_name=active_sec[1],
                     language_mode=active_sec[2],
-                    question_number=effective_q_num,
+                    question_number=normalized_cbt_counter,
+                    original_question_number=parsed_orig_num,
                     original_number_label=f"Q.{raw_num_str}",
+                    reading_order_index=normalized_cbt_counter,
                 )
                 continue
 

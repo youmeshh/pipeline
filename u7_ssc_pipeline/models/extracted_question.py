@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 
 class ExtractionMethod(str, Enum):
-    """Identifies the primary method used to extract a question or region."""
+    """Identifies the primary or hybrid method used to extract a question or region."""
 
     PYMUPDF_SPANS = "pymupdf_spans"
     PDFPLUMBER_LAYOUT = "pdfplumber_layout"
@@ -20,7 +20,9 @@ class ExtractionMethod(str, Enum):
     OCR_TESSERACT = "ocr_tesseract"
     HYBRID_TEXT_AND_OCR = "hybrid_text_and_ocr"
     VECTOR_MATH_RECONSTRUCTOR = "vector_math_reconstructor"
+    GEMINI_VISION_PRIMARY = "gemini_vision_primary"
     GEMINI_VISION_ASSISTED = "gemini_vision_assisted"
+    AI_FIRST_HYBRID_CONSENSUS = "ai_first_hybrid_consensus"
 
 
 class LanguageMode(str, Enum):
@@ -266,12 +268,13 @@ class ExtractedSection:
 class ExtractedQuestion:
     """
     Canonical representation of an extracted SSC CGL question with complete source
-    traceability, raw vs formatted content, mathematical flags, and visual assets.
+    traceability, raw vs formatted content, multi-source evidence (Native PDF, Local OCR,
+    Gemini Vision), original source numbering vs normalized CBT numbering, and visual assets.
     """
 
     question_id: str
-    question_number: int
-    original_number_label: str
+    question_number: int  # Normalized CBT sequential number (1..N)
+    original_number_label: str  # Original printed label, e.g., "Q.201", "Q.2105", "Q.1"
     section_id: str
     section_name: str
     language_mode: LanguageMode
@@ -282,10 +285,22 @@ class ExtractedQuestion:
     raw_text_hi: Optional[str] = None
     text_hi: Optional[str] = None
 
+    # Original Source Numbering & Reading Order (Never conflated with normalized question_number)
+    original_question_number: Optional[int] = None
+    reading_order_index: int = 0
+    expected_option_count: int = 4
+
+    # Multi-Source Evidence (Section 4 AI-Based Cross-Verification)
+    native_extracted_text: Optional[str] = None
+    ocr_extracted_text: Optional[str] = None
+    ai_vision_extracted_text: Optional[str] = None
+    ai_vision_confidence: Optional[float] = None
+    raw_source_lines: List[Any] = field(default_factory=list)
+
     # Passage (if part of RC / Cloze / Data Interpretation)
     passage: Optional[ExtractedPassage] = None
 
-    # Options (must have 4 distinct options A, B, C, D)
+    # Options
     options: List[ExtractedOption] = field(default_factory=list)
 
     # Visual / Diagram Attributes
@@ -315,11 +330,24 @@ class ExtractedQuestion:
     ocr_confidence: Optional[float] = None
     extraction_warnings: List[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        if self.original_question_number is None:
+            import re
+            m = re.search(r"(\d+)", self.original_number_label or "")
+            self.original_question_number = int(m.group(1)) if m else self.question_number
+        if self.reading_order_index <= 0:
+            self.reading_order_index = self.question_number
+        if self.native_extracted_text is None and self.raw_text_en:
+            self.native_extracted_text = self.raw_text_en
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "question_id": self.question_id,
             "question_number": self.question_number,
+            "original_question_number": self.original_question_number,
             "original_number_label": self.original_number_label,
+            "reading_order_index": self.reading_order_index,
+            "expected_option_count": self.expected_option_count,
             "section_id": self.section_id,
             "section_name": self.section_name,
             "language_mode": self.language_mode.value,
@@ -327,6 +355,10 @@ class ExtractedQuestion:
             "text_en": self.text_en,
             "raw_text_hi": self.raw_text_hi,
             "text_hi": self.text_hi,
+            "native_extracted_text": self.native_extracted_text,
+            "ocr_extracted_text": self.ocr_extracted_text,
+            "ai_vision_extracted_text": self.ai_vision_extracted_text,
+            "ai_vision_confidence": self.ai_vision_confidence,
             "passage": self.passage.to_dict() if self.passage else None,
             "options": [opt.to_dict() for opt in self.options],
             "is_visual": self.is_visual,

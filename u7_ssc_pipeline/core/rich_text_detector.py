@@ -6,10 +6,9 @@ Addresses the known 01 Oct 2026 Tier-1 Shift 1 regression issue:
 Rules enforced:
 - Preserve Bold, Underline, Strike-through, Fill-in-the-blanks, Passages, Multi-line options,
   and Special symbols.
-- Flutter formatting compatibility:
-  • Bold: bold
-  • Underline: underline
-  • Strike-through: /strike/
+- Configurable Flutter formatting compatibility (`flutter_format_style`):
+  • "BRACKET_TAG" (default): `[bold:word]`, `[underline:word]`, `/strike/`
+  • "SYMBOL_DELIMITED": `**word**`, `__word__`, `/strike/`
 - NEVER generate HTML underline tags (<u>...</u>) or raw HTML tags.
 """
 
@@ -32,6 +31,23 @@ class RichTextDetector:
     words in English Comprehension / Reasoning), strike-through, and fill-in-the-blanks,
     converting them into U7 Flutter-compatible markers without HTML tags.
     """
+
+    def __init__(self, flutter_format_style: str = "BRACKET_TAG") -> None:
+        self.flutter_format_style = flutter_format_style
+
+    def _wrap_bold(self, value: str) -> str:
+        if self.flutter_format_style == "SYMBOL_DELIMITED":
+            return f"**{value}**"
+        return f"[bold:{value}]"
+
+    def _wrap_underline(self, value: str) -> str:
+        if self.flutter_format_style == "SYMBOL_DELIMITED":
+            return f"__{value}__"
+        return f"[underline:{value}]"
+
+    @staticmethod
+    def _wrap_strike(value: str) -> str:
+        return f"/{value}/"
 
     def detect_vector_underlines_on_spans(
         self,
@@ -80,10 +96,6 @@ class RichTextDetector:
         """
         Serialize a sequence of `RichTextSpan` objects into U7 Flutter-compatible text
         and return `(formatted_text, detected_markers)`.
-        Flutter compatibility rules:
-        - Bold: wrapped with `bold` marker or tracked in metadata
-        - Underline: wrapped with `underline` marker (never `<u>`)
-        - Strike-through: `/strike/`
         """
         if not spans:
             return "", []
@@ -114,15 +126,15 @@ class RichTextDetector:
 
             formatted = core
             if sp.is_strikethrough:
-                formatted = f"/{formatted}/"
+                formatted = self._wrap_strike(formatted)
                 if "strike" not in detected:
                     detected.append("strike")
             if sp.is_underlined:
-                formatted = f"[underline:{formatted}]"
+                formatted = self._wrap_underline(formatted)
                 if "underline" not in detected:
                     detected.append("underline")
             if sp.is_bold:
-                formatted = f"[bold:{formatted}]"
+                formatted = self._wrap_bold(formatted)
                 if "bold" not in detected:
                     detected.append("bold")
 
@@ -151,15 +163,15 @@ class RichTextDetector:
 
         if HTML_UNDERLINE_RE.search(out):
             detected.append("underline")
-            out = HTML_UNDERLINE_RE.sub(r"[underline:\1]", out)
+            out = HTML_UNDERLINE_RE.sub(lambda m: self._wrap_underline(m.group(1)), out)
 
         if HTML_BOLD_RE.search(out):
             detected.append("bold")
-            out = HTML_BOLD_RE.sub(r"[bold:\1]", out)
+            out = HTML_BOLD_RE.sub(lambda m: self._wrap_bold(m.group(1)), out)
 
         if HTML_STRIKE_RE.search(out):
             detected.append("strike")
-            out = HTML_STRIKE_RE.sub(r"/\1/", out)
+            out = HTML_STRIKE_RE.sub(lambda m: self._wrap_strike(m.group(1)), out)
 
         out, has_blank = self.normalize_fill_in_the_blanks(out)
         if has_blank:

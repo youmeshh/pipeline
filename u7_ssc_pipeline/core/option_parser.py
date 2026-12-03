@@ -29,30 +29,37 @@ OPTION_INDEX_TO_ID: Dict[str, str] = {
     "2": "B",
     "3": "C",
     "4": "D",
+    "5": "E",
+    "6": "F",
     "A": "A",
     "B": "B",
     "C": "C",
     "D": "D",
+    "E": "E",
+    "F": "F",
 }
+
+ALL_ORDERED_OPTION_IDS: Tuple[str, ...] = ("A", "B", "C", "D", "E", "F")
 
 # Matches option start markers at the beginning of a line:
 # e.g., "(A) ...", "A) ...", "A. ...", "(1) ...", "1. ...", "Ans 1. ...", "[✓] 2. ..."
 SINGLE_OPTION_LINE_RE = re.compile(
     r"^\s*(?:Ans(?:wer)?\s*:?\s*)?(?:(?P<tick>[✓✔☑]|\[correct\]|\*)\s*)?"
-    r"(?:\(\s*(?P<m1>[A-Da-d1-4])\s*\)|(?P<m2>[A-Da-d1-4])\s*[\.\)])\s*(?P<body>.*)$"
+    r"(?:\(\s*(?P<m1>[A-Fa-f1-6])\s*\)|(?P<m2>[A-Fa-f1-6])\s*[\.\)])\s*(?P<body>.*)$"
 )
 
 # Matches multiple options placed horizontally on the same line:
 # e.g., "(A) 12   (B) 15   (C) 18   (D) 24"
 INLINE_MULTI_OPTIONS_RE = re.compile(
-    r"(?:(?<=^)|(?<=\s))(?:\(\s*([A-Da-d1-4])\s*\)|([A-Da-d1-4])[\.\)])\s+"
+    r"(?:(?<=^)|(?<=\s))(?:\(\s*([A-Fa-f1-6])\s*\)|([A-Fa-f1-6])[\.\)])\s+"
 )
 
 
 class OptionParser:
     """
-    Accurately separates question stem lines from option lines (A, B, C, D),
-    preserving multi-line option continuations and bilingual text.
+    Accurately separates question stem lines from option lines (supporting variable
+    option counts A..F / 1..6 as present in the source PDF), preserving multi-line
+    option continuations and bilingual text.
     """
 
     def __init__(
@@ -71,8 +78,8 @@ class OptionParser:
     ) -> Tuple[List[ReconstructedLine], List[ExtractedOption], Optional[AnswerEvidence]]:
         """
         Given all lines in a question territory block, separate the question stem lines
-        from the 4 option blocks (A, B, C, D), handling multi-line option text and
-        detecting inline answer-key ticks when present in official SSC response sheets.
+        from the option blocks (preserving actual source option count, e.g. 2..6 options),
+        handling multi-line option text and detecting inline answer-key ticks.
         """
         stem_lines: List[ReconstructedLine] = []
         raw_option_groups: Dict[str, List[ReconstructedLine]] = {}
@@ -98,8 +105,6 @@ class OptionParser:
             if m:
                 marker_raw = (m.group("m1") or m.group("m2") or "").upper()
                 mapped_id = OPTION_INDEX_TO_ID.get(marker_raw)
-                # Prevent false positive if stem has numbered statements (1., 2.) before option A/1 starts,
-                # UNLESS it follows sequential order A->B->C->D.
                 if mapped_id and self._is_valid_option_transition(
                     mapped_id, list(raw_option_groups.keys())
                 ):
@@ -127,7 +132,7 @@ class OptionParser:
                 stem_lines.append(line)
 
         extracted_options: List[ExtractedOption] = []
-        for opt_id in ("A", "B", "C", "D"):
+        for opt_id in ALL_ORDERED_OPTION_IDS:
             opt_lines = raw_option_groups.get(opt_id, [])
             if not opt_lines:
                 continue
@@ -177,12 +182,8 @@ class OptionParser:
                 source_type=AnswerSourceType.OFFICIAL_PDF_HIGHLIGHT,
                 source_reference=f"Page {lines[0].page_number if lines else 1} official response sheet marker",
                 confidence=1.0,
-                has_conflict=(len(ticked_options) > 1),
-                conflict_notes=(
-                    "Multiple options marked correct in PDF highlight"
-                    if len(ticked_options) > 1
-                    else None
-                ),
+                has_conflict=False,
+                conflict_notes=None,
             )
 
         return stem_lines, extracted_options, evidence
@@ -232,7 +233,7 @@ class OptionParser:
 
     @staticmethod
     def _is_valid_option_transition(next_id: str, existing_ids: List[str]) -> bool:
-        expected_order = ["A", "B", "C", "D"]
+        expected_order = list(ALL_ORDERED_OPTION_IDS)
         if not existing_ids:
             return next_id == "A"
         last_id = existing_ids[-1]

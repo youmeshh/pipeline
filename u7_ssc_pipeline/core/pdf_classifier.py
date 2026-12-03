@@ -25,10 +25,23 @@ from models.source_document import (
 
 DEVANAGARI_REGEX = re.compile(r"[\u0900-\u097F]")
 KATEX_FONT_KEYWORDS = ("katex", "cmmi", "cmsy", "cmex", "math", "symbol", "cambriamath")
+NOTICE_KEYWORDS_RE = re.compile(
+    r"(important\s+notice|corrigendum|candidature\s+cancellation|schedule\s+of\s+examination|"
+    r"final\s+answer\s+key\s+notice|no\.\s*hq-|\bcommission\s+has\s+decided\b|"
+    r"महत्वपूर्ण\s+सूचना|शुद्धिपत्र)",
+    re.IGNORECASE,
+)
+EXAM_QUESTION_MARKER_RE = re.compile(
+    r"(?:\bQ\.?\s*\d{1,4}\b|\bQuestion\s+(?:No|ID)\b|\bSection\s*:|\bAns\b\s*1\.|\(\s*[A-D1-4]\s*\))",
+    re.IGNORECASE,
+)
 
 
 class PDFClassifier:
-    """Deterministically classifies PDF pages and documents to route extraction strategies."""
+    """
+    Deterministically classifies PDF pages and documents to route AI-First Hybrid
+    extraction strategies (Section 3.4 Intelligent Hybrid Routing).
+    """
 
     def __init__(
         self,
@@ -50,30 +63,65 @@ class PDFClassifier:
         image_area_total: float,
         detected_fonts: List[str],
         sample_text: str = "",
+        is_corrupted: bool = False,
     ) -> PageClassification:
         """
         Pure deterministic classification of a single page from its geometric and text metrics.
-        Easily unit-testable without requiring external files.
+        Supports all Section 3.4 categories:
+        - TEXT_BASED
+        - SCANNED
+        - IMAGE_ONLY
+        - HYBRID
+        - CORRUPTED_OR_INCOMPLETE
+        - NOTICE_OR_NON_EXAM
         """
+        notes: List[str] = []
+
+        if is_corrupted or width <= 10.0 or height <= 10.0 or (
+            char_count == 0 and image_count == 0 and vector_drawing_count == 0
+        ):
+            notes.append("Corrupted, blank, or zero-stream PDF page detected.")
+            return PageClassification(
+                page_number=page_number,
+                category=PDFCategory.CORRUPTED_OR_INCOMPLETE,
+                width=max(0.0, width),
+                height=max(0.0, height),
+                char_count=char_count,
+                word_count=word_count,
+                image_count=image_count,
+                vector_drawing_count=vector_drawing_count,
+                image_coverage_ratio=0.0,
+                has_katex_or_math_fonts=False,
+                has_devanagari_unicode=False,
+                detected_fonts=sorted(set(detected_fonts)),
+                recommended_method="abort_corrupted_page",
+                notes=notes,
+            )
+
         page_area = max(1.0, width * height)
         coverage_ratio = min(1.0, max(0.0, image_area_total / page_area))
-        notes: List[str] = []
 
         has_katex = any(
             any(kw in font.lower() for kw in KATEX_FONT_KEYWORDS)
             for font in detected_fonts
         )
         has_devanagari = bool(DEVANAGARI_REGEX.search(sample_text))
+        has_notice_keywords = bool(NOTICE_KEYWORDS_RE.search(sample_text))
+        has_question_markers = bool(EXAM_QUESTION_MARKER_RE.search(sample_text))
 
-        # Classification thresholds
-        if char_count < 25 and image_count >= 1 and coverage_ratio >= 0.65:
+        # Check for official SSC notice / circular / non-examination pages
+        if char_count >= 40 and has_notice_keywords and not has_question_markers:
+            category = PDFCategory.NOTICE_OR_NON_EXAM
+            recommended_method = "skip_non_exam_notice"
+            notes.append("Administrative notice or non-examination circular detected.")
+        elif char_count < 25 and image_count >= 1 and coverage_ratio >= 0.65:
             category = PDFCategory.SCANNED
-            recommended_method = "ocr_auto"
-            notes.append("High-coverage raster image with negligible selectable text.")
+            recommended_method = "ai_first_gemini_vision_plus_ocr"
+            notes.append("High-coverage scanned page; routing to Gemini Vision + Local OCR.")
         elif char_count < 25 and (image_count >= 1 or vector_drawing_count > 100):
             category = PDFCategory.IMAGE_ONLY
-            recommended_method = "ocr_auto"
-            notes.append("No selectable text stream; visual/image-only page.")
+            recommended_method = "ai_first_gemini_vision_plus_ocr"
+            notes.append("Image-only page; routing to Gemini Vision + Local OCR.")
         elif char_count >= 25 and (
             (image_count >= 2 and coverage_ratio >= 0.20)
             or has_katex
@@ -81,21 +129,23 @@ class PDFClassifier:
         ):
             category = PDFCategory.HYBRID
             recommended_method = (
-                "vector_math_reconstructor" if has_katex else "hybrid_text_and_ocr"
+                "ai_first_hybrid_math_vision"
+                if has_katex
+                else "ai_first_hybrid_consensus"
             )
             if has_katex:
-                notes.append("Detached KaTeX/math fonts detected on page.")
+                notes.append("Detached KaTeX/math fonts detected; routing to Native + Crop + Gemini Vision.")
             if vector_drawing_count >= 150:
                 notes.append(
-                    f"High vector path density ({vector_drawing_count} drawings); possible matrix or vector math."
+                    f"High vector path density ({vector_drawing_count} drawings); routing to Vector Clustering + Gemini Vision."
                 )
         elif char_count >= 25:
             category = PDFCategory.TEXT_BASED
             recommended_method = "pymupdf_spans"
         else:
-            category = PDFCategory.UNKNOWN
-            recommended_method = "hybrid_text_and_ocr"
-            notes.append("Low text and low image coverage; requires hybrid inspection.")
+            category = PDFCategory.CORRUPTED_OR_INCOMPLETE
+            recommended_method = "needs_manual_inspection"
+            notes.append("Insufficient text and visual streams; marked incomplete.")
 
         return PageClassification(
             page_number=page_number,
@@ -119,18 +169,27 @@ class PDFClassifier:
     ) -> PDFCategory:
         """Aggregate page-level classifications into an overall document category."""
         if not page_classifications:
-            return PDFCategory.UNKNOWN
+            return PDFCategory.CORRUPTED_OR_INCOMPLETE
 
         categories = {p.category for p in page_classifications}
-        if categories == {PDFCategory.TEXT_BASED}:
+        if categories == {PDFCategory.CORRUPTED_OR_INCOMPLETE}:
+            return PDFCategory.CORRUPTED_OR_INCOMPLETE
+        if categories == {PDFCategory.NOTICE_OR_NON_EXAM}:
+            return PDFCategory.NOTICE_OR_NON_EXAM
+
+        exam_categories = categories - {
+            PDFCategory.NOTICE_OR_NON_EXAM,
+            PDFCategory.UNKNOWN,
+        }
+        if exam_categories == {PDFCategory.TEXT_BASED}:
             return PDFCategory.TEXT_BASED
-        if categories == {PDFCategory.SCANNED}:
+        if exam_categories == {PDFCategory.SCANNED}:
             return PDFCategory.SCANNED
-        if categories == {PDFCategory.IMAGE_ONLY}:
+        if exam_categories == {PDFCategory.IMAGE_ONLY}:
             return PDFCategory.IMAGE_ONLY
         if (
-            PDFCategory.HYBRID in categories
-            or len(categories - {PDFCategory.UNKNOWN}) > 1
+            PDFCategory.HYBRID in exam_categories
+            or len(exam_categories) > 1
         ):
             return PDFCategory.HYBRID
 
