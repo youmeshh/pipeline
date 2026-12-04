@@ -213,24 +213,18 @@ class MathExtractor:
         return issues
 
     @staticmethod
-    def detect_grid_border_boxes(
+    def _classify_grid_border_strokes(
         page_number: int,
         drawings: List[Dict[str, Any]],
         page_width: float = 595.9,
         page_height: float = 842.0,
-    ) -> List[BoundingBox]:
+    ) -> Tuple[List[BoundingBox], List[BoundingBox]]:
         """
-        Detect horizontal and vertical table/matrix grid border strokes on `page_number`:
-        - Vertical thin strokes (`0.2 <= clipped_w <= 2.5 and clipped_h >= 6.0`)
-        - Horizontal thin strokes (`0.2 <= clipped_h <= 2.5 and 3.5 <= clipped_w < 180.0`)
-          that either:
-          (a) intersect/touch >= 1 vertical stroke `v`
-              (`(h.x0 - 3.0) <= ((v.x0 + v.x1) / 2.0) <= (h.x1 + 3.0)` AND
-               `(v.y0 - 3.0) <= ((h.y0 + h.y1) / 2.0) <= (v.y1 + 3.0)`), OR
-          (b) form part of >= 2 colinear horizontally abutting strokes on the same `y`
-              (`abs(b1.y0 - b2.y0) <= 1.5` and `abs(b1.x1 - b2.x0) <= 2.0`).
-        Used both to reject matrix cell borders from `fraction_bar_boxes` and to exclude
-        them from `extract_horizontal_underline_boxes_from_drawings` (`Q13`).
+        Classify vector strokes on `page_number` into:
+        - `v_strokes`: Vertical thin strokes (`0.2 <= w <= 2.5 and h >= 6.0`)
+        - `grid_h_boxes`: Horizontal thin strokes (`0.2 <= h <= 2.5 and 3.5 <= w < 180.0`)
+          that either intersect/touch a vertical stroke (`within 3.0pt`) or form part of
+          colinear horizontally abutting table/matrix rows (`abs(dy0) <= 1.5`, `gap <= 2.0pt`).
         """
         v_strokes: List[BoundingBox] = []
         h_candidates: List[BoundingBox] = []
@@ -271,7 +265,7 @@ class MathExtractor:
             elif ("re" in ops or "l" in ops) and (0.2 <= clipped.height <= 2.5) and (3.5 <= clipped.width < 180.0):
                 h_candidates.append(clipped)
 
-        grid_boxes: List[BoundingBox] = list(v_strokes)
+        grid_h_boxes: List[BoundingBox] = []
         for h in h_candidates:
             h_mid_y = (h.y0 + h.y1) / 2.0
             touches_vertical = any(
@@ -286,9 +280,29 @@ class MathExtractor:
                 for other in h_candidates
             )
             if touches_vertical or is_colinear_abutting:
-                grid_boxes.append(h)
+                grid_h_boxes.append(h)
 
-        return grid_boxes
+        return v_strokes, grid_h_boxes
+
+    @staticmethod
+    def detect_grid_border_boxes(
+        page_number: int,
+        drawings: List[Dict[str, Any]],
+        page_width: float = 595.9,
+        page_height: float = 842.0,
+    ) -> List[BoundingBox]:
+        """
+        Detect horizontal and vertical table/matrix grid border strokes on `page_number`.
+        Used both to keep matrix cell borders intact inside `cluster_vector_drawings` (`Q13`),
+        reject them from `fraction_bar_boxes`, and exclude them from vector underline detection.
+        """
+        v_strokes, grid_h_boxes = MathExtractor._classify_grid_border_strokes(
+            page_number=page_number,
+            drawings=drawings,
+            page_width=page_width,
+            page_height=page_height,
+        )
+        return v_strokes + grid_h_boxes
 
     @staticmethod
     def extract_vector_math_primitives(
@@ -305,14 +319,18 @@ class MathExtractor:
           Never discards `'c'` paths when raw unclipped `rect.x1 > page_width` (`Q60`).
         - `fraction_bar_boxes`: Horizontal `'re'` (or thin `'l'`) fraction bars
           (`0.2 <= clipped.height <= 2.5` and `3.5 <= clipped.width < 180.0`), excluding
-          any horizontal stroke that touches a vertical stroke or forms colinear abutting
-          table/matrix borders (`Q13`).
+          any horizontal stroke identified as a table/matrix grid border (`Q13`).
         Skips any drawing intersecting `exclude_boxes` (e.g. matrix/table grids).
         """
         radical_boxes: List[BoundingBox] = []
         raw_h_candidates: List[BoundingBox] = []
-        v_strokes: List[BoundingBox] = []
         ex_list = exclude_boxes or []
+        _, grid_h_boxes = MathExtractor._classify_grid_border_strokes(
+            page_number=page_number,
+            drawings=drawings,
+            page_width=page_width,
+            page_height=page_height,
+        )
 
         def _overlaps_excluded(box: BoundingBox, margin: float = 2.0) -> bool:
             for ex in ex_list:
@@ -357,15 +375,7 @@ class MathExtractor:
                 page_height=page_height,
                 page_number=page_number,
             )
-            if clipped is None:
-                continue
-
-            # Collect vertical strokes even before exclude_boxes check so grid intersections are always detected
-            if ("re" in ops or "l" in ops) and (0.2 <= clipped.width <= 2.5) and (clipped.height >= 6.0):
-                v_strokes.append(clipped)
-                continue
-
-            if _overlaps_excluded(clipped):
+            if clipped is None or _overlaps_excluded(clipped):
                 continue
 
             # 1. Check for Bezier 'c' radical symbol
@@ -394,24 +404,17 @@ class MathExtractor:
             if ("re" in ops or "l" in ops) and (0.2 <= clipped.height <= 2.5) and (3.5 <= clipped.width < 180.0):
                 raw_h_candidates.append(clipped)
 
-        # Reject horizontal grid/table border strokes touching vertical strokes or forming colinear abutting rows
-        fraction_bar_boxes: List[BoundingBox] = []
-        for h in raw_h_candidates:
-            h_mid_y = (h.y0 + h.y1) / 2.0
-            touches_vertical = any(
-                (h.x0 - 3.0) <= ((v.x0 + v.x1) / 2.0) <= (h.x1 + 3.0)
-                and (v.y0 - 3.0) <= h_mid_y <= (v.y1 + 3.0)
-                for v in v_strokes
+        fraction_bar_boxes = [
+            h
+            for h in raw_h_candidates
+            if not any(
+                abs(h.x0 - gh.x0) <= 0.1
+                and abs(h.y0 - gh.y0) <= 0.1
+                and abs(h.x1 - gh.x1) <= 0.1
+                and abs(h.y1 - gh.y1) <= 0.1
+                for gh in grid_h_boxes
             )
-            is_colinear_abutting = any(
-                other is not h
-                and abs(h.y0 - other.y0) <= 1.5
-                and (abs(h.x1 - other.x0) <= 2.0 or abs(other.x1 - h.x0) <= 2.0)
-                for other in raw_h_candidates
-            )
-            if touches_vertical or is_colinear_abutting:
-                continue
-            fraction_bar_boxes.append(h)
+        ]
 
         return radical_boxes, fraction_bar_boxes
 
@@ -1153,11 +1156,15 @@ class MathExtractor:
                 "Detected empty detached-KaTeX expression hole in question stem or option."
             )
 
-        # 2. Strip inline/display math dollar wrappers ($...$ or $$...$$) without changing inner expression
+        # 2. Strip paired inline/display math dollar wrappers ($...$ or $$...$$) without altering spaced symbolic '$' (`M $ N`)
         if "$" in working:
-            raw_fragments.append(working)
-            working = re.sub(r"\$\$(.+?)\$\$", r"\1", working)
-            working = re.sub(r"\$([^$]+?)\$", r"\1", working)
+            has_latex_dollars = bool(
+                re.search(r"\$\$.+?\$\$|\$(?!\s)[^$\n]+?(?<!\s)\$", working)
+            )
+            if has_latex_dollars:
+                raw_fragments.append(working)
+                working = re.sub(r"\$\$(.+?)\$\$", r"\1", working)
+                working = re.sub(r"\$(?!\s)([^$\n]+?)(?<!\s)\$", r"\1", working)
 
         # 3. Convert LaTeX symbol macros and superscripts/subscripts first so inner terms are clean Unicode
         for latex_cmd, uni_sym in LATEX_SYMBOL_REPLACEMENTS:
@@ -1218,8 +1225,13 @@ class MathExtractor:
             norm_fragments.append(replacement)
             working = working[: m.start()] + replacement + working[m.end() :]
 
-        # 6. Standardize binary minus between numbers/variables to Unicode minus (−) when appropriate
-        working = re.sub(r"(?<=[0-9a-zA-Z⁰¹²³⁴⁵⁶⁷⁸⁹θ\)])\s*-\s+(?=[0-9a-zA-Z√\(])", " − ", working)
+        # 6. Standardize binary minus between numbers/variables to Unicode minus (−) when appropriate,
+        # without mutating wrapped hyphenated prose words like "column- wise" (`Q13`).
+        working = re.sub(
+            r"(?<![A-Za-z][A-Za-z])(?<=[0-9a-zA-Z⁰¹²³⁴⁵⁶⁷⁸⁹θ\)])-\s+(?=[0-9a-zA-Z√\(])",
+            " − ",
+            working,
+        )
         working = re.sub(r"(?<=[0-9a-zA-Z⁰¹²³⁴⁵⁶⁷⁸⁹θ\)])\s+-\s*(?=[0-9a-zA-Z√\(])", " − ", working)
         working = re.sub(r"(?<=\))\s*-\s*(?=\()", " − ", working)
 

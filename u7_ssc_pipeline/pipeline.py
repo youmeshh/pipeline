@@ -282,13 +282,12 @@ class U7SSCPipeline:
         diagram_output_dir: Path,
         page_fraction_bars: Optional[Dict[int, List[BoundingBox]]] = None,
         page_radical_boxes: Optional[Dict[int, List[BoundingBox]]] = None,
+        page_line_boxes: Optional[Dict[int, List[BoundingBox]]] = None,
     ) -> None:
         """
         Bind extracted page diagrams (vector matrices like Q213 and non-watermark embedded figures)
-        to their matching questions/options, render 300-DPI stem math crops for questions with
-        unrendered vector radicals/fractions (`Q59, Q60, Q62, Q68, Q69, Q70`), and render
-        exact-column 300-DPI cropped images for 2D/vector-math options (`Q55, Q64, Q67 Opt B/C, Q69, Q75 Opt C`)
-        with zero neighbor spillover (`Condition #3`).
+        to their matching questions/options, and render clamped 300-DPI fallback crops ONLY if
+        any uncollapsed vector radicals/fractions remain (`ADR-002 Revision 2` + `BUG-P2-02`).
         """
         crop_dpi = getattr(self.config.resources, "high_res_crop_dpi", 300) or 300
 
@@ -303,11 +302,24 @@ class U7SSCPipeline:
             katex_spans_on_page = page_katex_spans.get(p_num, [])
             p_bars = (page_fraction_bars or {}).get(p_num, [])
             p_rads = (page_radical_boxes or {}).get(p_num, [])
+            avoid_text_boxes = (page_line_boxes or {}).get(p_num, [])
 
             for idx, q in enumerate(page_qs):
                 if not q.question_bbox:
                     continue
                 q_y0 = q.question_bbox.y0
+                prev_floor_y: Optional[float] = None
+                if idx > 0 and page_qs[idx - 1].question_bbox:
+                    prev_q = page_qs[idx - 1]
+                    prev_floor_y = prev_q.question_bbox.y1
+                    prev_opt_ys = [
+                        ob.bbox.y1
+                        for ob in prev_q.options
+                        if ob.bbox and ob.bbox.page_number == p_num
+                    ]
+                    if prev_opt_ys:
+                        prev_floor_y = max(prev_floor_y, max(prev_opt_ys))
+
                 next_q_y0: Optional[float] = (
                     page_qs[idx + 1].question_bbox.y0
                     if (idx + 1) < len(page_qs) and page_qs[idx + 1].question_bbox
@@ -348,6 +360,7 @@ class U7SSCPipeline:
                         candidate_regions=band_candidates,
                         output_dir=diagram_output_dir,
                         pdf_path=pdf_path,
+                        avoid_text_boxes=avoid_text_boxes,
                     )
                     if linked_assets:
                         q.diagram_assets.extend(linked_assets)
@@ -362,10 +375,7 @@ class U7SSCPipeline:
                                         opt.diagram_asset = asset
                                         opt.image_url = asset.file_path
 
-                # 3. Step 8B: Stem 2D / Radical Crop Rendering (`Q59, Q60, Q62, Q68, Q69, Q70`)
-                # When a question stem contains unrendered vector radicals ('c') or fraction bars ('re'),
-                # render a tight 300-DPI PNG crop of the stem region (clamped strictly above the first option row)
-                # and bind `q.image_url` while keeping `q.text_en` populated and `q.is_visual_verified = False`.
+                # 3. Step 8B: Fallback Stem 2D / Radical Crop Rendering (only when uncollapsed)
                 if (
                     (q.has_unrendered_vector_math or q.vector_radical_count > 0 or q.vector_fraction_bar_count > 0)
                     and not q.image_url
@@ -379,8 +389,10 @@ class U7SSCPipeline:
                         if same_page_opt_boxes
                         else None
                     )
-                    stem_crop_y0 = max(0.0, q_y0 - 10.5)
-                    stem_crop_y1 = q.question_bbox.y1 + 6.0
+                    stem_crop_y0 = max(0.0, q_y0 - 6.0)
+                    if prev_floor_y is not None and prev_floor_y < q_y0:
+                        stem_crop_y0 = min(q_y0, max(stem_crop_y0, prev_floor_y + 1.5))
+                    stem_crop_y1 = q.question_bbox.y1 + 4.5
                     if first_opt_y0 is not None:
                         stem_crop_y1 = min(stem_crop_y1, first_opt_y0 - 2.0)
                     if next_q_y0 is not None:
@@ -447,7 +459,7 @@ class U7SSCPipeline:
                         and other.bbox.x0 > opt.bbox.x0 + 8.0
                     ]
                     if right_neighbors:
-                        col_right_bound = min(right_neighbors) - 2.0
+                        col_right_bound = min(right_neighbors) - 5.0
                     else:
                         col_right_bound = min(
                             508.0, max(opt.bbox.x1 + 12.0, opt.bbox.x0 + 115.0)
@@ -488,21 +500,52 @@ class U7SSCPipeline:
                         opt_is_empty = True
 
                     opt_needs_crop = bool(
-                        opt_is_empty
-                        or opt.has_stacked_fraction
-                        or opt.has_unrendered_vector_math
+                        not opt.image_url
+                        and (
+                            opt_is_empty
+                            or opt.has_stacked_fraction
+                            or opt.has_unrendered_vector_math
+                        )
                     )
 
                     if opt_needs_crop and pdf_path.exists():
                         all_opt_boxes = [opt.bbox] + col_bars + col_rads
                         min_y0 = min(b.y0 for b in all_opt_boxes)
                         max_y1 = max(b.y1 for b in all_opt_boxes)
+                        above_ys = [q.question_bbox.y1] + [
+                            other.bbox.y1
+                            for other in q.options
+                            if other.option_id != opt.option_id
+                            and other.bbox is not None
+                            and other.bbox.page_number == p_num
+                            and other.bbox.y1 <= min_y0 + 0.5
+                        ]
+                        above_floor_y = max((y for y in above_ys if y <= min_y0 + 0.5), default=None)
+                        below_ys = [
+                            other.bbox.y0
+                            for other in q.options
+                            if other.option_id != opt.option_id
+                            and other.bbox is not None
+                            and other.bbox.page_number == p_num
+                            and other.bbox.y0 >= max_y1 - 0.5
+                        ]
+                        if next_q_y0 is not None and next_q_y0 >= max_y1 - 0.5:
+                            below_ys.append(next_q_y0)
+                        below_ceil_y = min(below_ys, default=None)
+
+                        slot_y0 = max(0.0, min_y0 - 4.5)
+                        if above_floor_y is not None:
+                            slot_y0 = min(min_y0, max(slot_y0, above_floor_y + 1.5))
+                        slot_y1 = min(840.0, max(max_y1 + 4.5, min_y0 + 16.0))
+                        if below_ceil_y is not None:
+                            slot_y1 = max(max_y1, min(slot_y1, below_ceil_y - 1.5))
+
                         slot_bbox = BoundingBox(
                             page_number=p_num,
                             x0=col_left,
-                            y0=max(0.0, min_y0 - 8.5),
+                            y0=slot_y0,
                             x1=min(590.0, col_right_bound),
-                            y1=min(840.0, max(max_y1 + 8.5, min_y0 + 22.0)),
+                            y1=slot_y1,
                         )
                         try:
                             diagram_output_dir.mkdir(parents=True, exist_ok=True)
@@ -589,6 +632,7 @@ class U7SSCPipeline:
         page_katex_spans: Dict[int, List[RichTextSpan]] = {}
         page_fraction_bars: Dict[int, List[BoundingBox]] = {}
         page_radical_boxes: Dict[int, List[BoundingBox]] = {}
+        page_line_boxes: Dict[int, List[BoundingBox]] = {}
         xref_page_occurrences: Counter[int] = Counter()
         valid_page_count = 0
 
@@ -613,24 +657,26 @@ class U7SSCPipeline:
             for xr in seen_xrefs_on_page:
                 xref_page_occurrences[xr] += 1
 
-            # 1. Cluster vector drawings to detect matrix grids (e.g. Q213) and vector figures
-            vector_clusters = self.diagram_extractor.cluster_vector_drawings(
-                page_number=p_num,
-                drawings=drawings,
-                page_width=page_w,
-                page_height=page_h,
-            )
-            page_vector_clusters[p_num] = vector_clusters
-            matrix_boxes = [c_box for c_box, is_mat in vector_clusters if is_mat]
-
-            # 1b. Extract clipped vector math primitives (Bezier 'c' radicals and candidate 're' fraction bars)
-            # and detect matrix/table grid border strokes so they are excluded from fraction bars and underlines
+            # 1a. Detect matrix/table grid border strokes first so horizontal cell borders stay intact during clustering
             grid_border_boxes = self.math_extractor.detect_grid_border_boxes(
                 page_number=p_num,
                 drawings=drawings,
                 page_width=page_w,
                 page_height=page_h,
             )
+
+            # 1b. Cluster vector drawings to detect matrix grids (e.g. Q213) and vector figures
+            vector_clusters = self.diagram_extractor.cluster_vector_drawings(
+                page_number=p_num,
+                drawings=drawings,
+                page_width=page_w,
+                page_height=page_h,
+                grid_border_boxes=grid_border_boxes,
+            )
+            page_vector_clusters[p_num] = vector_clusters
+            matrix_boxes = [c_box for c_box, is_mat in vector_clusters if is_mat]
+
+            # 1c. Extract clipped vector math primitives (Bezier 'c' radicals and candidate 're' fraction bars)
             p_rads, raw_p_bars = self.math_extractor.extract_vector_math_primitives(
                 page_number=p_num,
                 drawings=drawings,
@@ -728,6 +774,10 @@ class U7SSCPipeline:
                 matrix_or_table_boxes=matrix_boxes + grid_border_boxes + p_bars,
             )
             if h_underline_boxes:
+                if raw_dict and raw_dict.get("blocks"):
+                    direct_spans = self.loader.split_spans_at_underline_boxes(
+                        p_num, direct_spans, raw_dict, h_underline_boxes
+                    )
                 direct_spans = self.rich_detector.detect_vector_underlines_on_spans(
                     direct_spans, h_underline_boxes
                 )
@@ -748,6 +798,9 @@ class U7SSCPipeline:
                 radical_boxes=p_rads,
                 math_extractor=self.math_extractor,
             )
+            page_line_boxes[p_num] = [
+                ln.bbox for ln in direct_lines if ln.bbox is not None
+            ]
 
             # ADR-002 Revision 2: Only retain UNCONSUMED vector fraction bars and radicals
             # so cleanly collapsed Pure Unicode 2D math questions/options keep image_url = None
@@ -847,6 +900,7 @@ class U7SSCPipeline:
             diagram_output_dir=diagram_dir,
             page_fraction_bars=page_fraction_bars,
             page_radical_boxes=page_radical_boxes,
+            page_line_boxes=page_line_boxes,
         )
 
         artifact = self.process_extracted_questions(

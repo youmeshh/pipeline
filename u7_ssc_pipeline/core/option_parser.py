@@ -303,10 +303,37 @@ class OptionParser:
 
         return working, stitched_ticks, ans_page, ans_y1
 
+    @staticmethod
+    def _filter_inline_marker_matches(
+        raw_matches: List[re.Match[str]],
+        allow_numeric_markers: bool,
+        prefer_parenthesized: bool = False,
+    ) -> Tuple[List[re.Match[str]], List[str]]:
+        """
+        Filter inline option marker matches, suppressing numeric noise `(केवल 2)` and
+        bare dot-letters (`E.`, `F.`, `G.`) inside parenthesized `(A)-(D)` blood-relation lines.
+        """
+        has_paren = prefer_parenthesized or any(bool(m.group(1)) for m in raw_matches)
+        matches: List[re.Match[str]] = []
+        markers: List[str] = []
+        for m in raw_matches:
+            if has_paren and not m.group(1):
+                continue
+            raw_marker = (m.group(1) or m.group(2) or "").upper()
+            if not allow_numeric_markers and raw_marker.isdigit():
+                continue
+            opt_id = OPTION_INDEX_TO_ID.get(raw_marker)
+            if not opt_id:
+                continue
+            matches.append(m)
+            markers.append(opt_id)
+        return matches, markers
+
     def _precompute_row_band_column_bounds(
         self,
         lines: List[ReconstructedLine],
         allow_numeric_markers: bool,
+        prefer_parenthesized: bool = False,
     ) -> List[Tuple[int, float, float, List[Tuple[str, float, float]]]]:
         """
         Fix 2.2: Pre-scan all option markers `(A)..(F)` across `lines` and group markers on the
@@ -322,40 +349,38 @@ class OptionParser:
             txt = ln.text.strip()
             if not txt:
                 continue
-            matches = list(INLINE_MULTI_OPTIONS_RE.finditer(txt))
-            if len(matches) >= 2:
-                filtered_matches: List[re.Match[str]] = []
-                markers: List[str] = []
-                for m in matches:
-                    raw_m = (m.group(1) or m.group(2) or "").upper()
-                    if not allow_numeric_markers and raw_m.isdigit():
-                        continue
-                    oid = OPTION_INDEX_TO_ID.get(raw_m)
-                    if not oid:
-                        continue
-                    filtered_matches.append(m)
-                    markers.append(oid)
-                if len(filtered_matches) >= 2:
-                    idxs = [ALL_ORDERED_OPTION_IDS.index(oid) for oid in markers]
-                    if all(idxs[i + 1] > idxs[i] for i in range(len(idxs) - 1)):
-                        x0s = self._resolve_inline_marker_x0_positions(
-                            ln, filtered_matches, markers
+            raw_matches = list(INLINE_MULTI_OPTIONS_RE.finditer(txt))
+            filtered_matches, markers = self._filter_inline_marker_matches(
+                raw_matches,
+                allow_numeric_markers=allow_numeric_markers,
+                prefer_parenthesized=prefer_parenthesized,
+            )
+            if len(filtered_matches) >= 2:
+                idxs = [ALL_ORDERED_OPTION_IDS.index(oid) for oid in markers]
+                if all(idxs[i + 1] > idxs[i] for i in range(len(idxs) - 1)):
+                    x0s = self._resolve_inline_marker_x0_positions(
+                        ln, filtered_matches, markers
+                    )
+                    for oid, mx0 in zip(markers, x0s):
+                        discovered.append(
+                            (ln.page_number, ln.bbox.y0, oid, mx0, ln.bbox.x1)
                         )
-                        for oid, mx0 in zip(markers, x0s):
-                            discovered.append(
-                                (ln.page_number, ln.bbox.y0, oid, mx0, ln.bbox.x1)
-                            )
                 continue
 
             m_s = SINGLE_OPTION_LINE_RE.match(txt)
             if m_s:
+                if prefer_parenthesized and not m_s.group("m1"):
+                    continue
                 raw_m = (m_s.group("m1") or m_s.group("m2") or "").upper()
                 if not allow_numeric_markers and raw_m.isdigit():
                     continue
                 oid = OPTION_INDEX_TO_ID.get(raw_m)
                 if oid:
                     # Find exact x0 of the single marker token
-                    m_inline = list(INLINE_MULTI_OPTIONS_RE.finditer(txt))
+                    m_inline = [
+                        m for m in INLINE_MULTI_OPTIONS_RE.finditer(txt)
+                        if not (prefer_parenthesized and not m.group(1))
+                    ]
                     if m_inline:
                         x0s = self._resolve_inline_marker_x0_positions(ln, [m_inline[0]], [oid])
                         mx0 = x0s[0]
@@ -479,24 +504,32 @@ class OptionParser:
                     )
                 )
 
-        # Detect whether this question block uses lettered options (A..F).
+        # Detect whether this question block uses lettered options (A..F) and/or parenthesized style `(A)-(D)`.
         lettered_hits = set()
+        paren_letter_hits = set()
         for ln in cleaned_input_lines:
             t = ln.text.strip()
             for m_in in INLINE_MULTI_OPTIONS_RE.finditer(t):
                 tok = (m_in.group(1) or m_in.group(2) or "").upper()
                 if tok in ("A", "B", "C", "D", "E", "F"):
                     lettered_hits.add(tok)
+                    if m_in.group(1):
+                        paren_letter_hits.add(tok)
             m_s = SINGLE_OPTION_LINE_RE.match(t)
             if m_s:
                 tok = (m_s.group("m1") or m_s.group("m2") or "").upper()
                 if tok in ("A", "B", "C", "D", "E", "F"):
                     lettered_hits.add(tok)
+                    if m_s.group("m1"):
+                        paren_letter_hits.add(tok)
         has_lettered_options = len(lettered_hits) >= 2
+        has_parenthesized_options = len(paren_letter_hits) >= 2
 
         # Fix 2.2: Pre-compute unified 10pt row-band column intervals across all option markers
         row_bands = self._precompute_row_band_column_bounds(
-            cleaned_input_lines, allow_numeric_markers=not has_lettered_options
+            cleaned_input_lines,
+            allow_numeric_markers=not has_lettered_options,
+            prefer_parenthesized=has_parenthesized_options,
         )
 
         def _lookup_band_intervals(
@@ -528,6 +561,7 @@ class OptionParser:
                 line,
                 allow_numeric_markers=not has_lettered_options,
                 override_col_intervals=band_override,
+                prefer_parenthesized=has_parenthesized_options,
             )
             if len(inline_splits) >= 2:
                 if band_override:
@@ -598,7 +632,7 @@ class OptionParser:
                 continue
 
             m = SINGLE_OPTION_LINE_RE.match(txt)
-            if m:
+            if m and not (has_parenthesized_options and not m.group("m1")):
                 marker_raw = (m.group("m1") or m.group("m2") or "").upper()
                 if has_lettered_options and marker_raw.isdigit():
                     marker_raw = ""
@@ -1158,6 +1192,7 @@ class OptionParser:
         line: ReconstructedLine,
         allow_numeric_markers: bool = True,
         override_col_intervals: Optional[List[Tuple[str, float, float]]] = None,
+        prefer_parenthesized: bool = False,
     ) -> Tuple[List[Tuple[str, ReconstructedLine, bool]], List[Tuple[str, float, float]]]:
         """
         Detect and split a single horizontal line containing multiple options (e.g. `(A)... (B)...`),
@@ -1171,19 +1206,11 @@ class OptionParser:
         if len(raw_matches) < 2:
             return [], []
 
-        matches: List[re.Match[str]] = []
-        extracted_markers: List[str] = []
-        for m in raw_matches:
-            raw_marker = (m.group(1) or m.group(2) or "").upper()
-            if not allow_numeric_markers and raw_marker.isdigit():
-                # ADR-005 (BUG-P1-01): Skip spurious numeric markers inside parenthetical Hindi/English
-                # text like `(केवल 2)` instead of aborting the entire option row!
-                continue
-            opt_id = OPTION_INDEX_TO_ID.get(raw_marker)
-            if not opt_id:
-                continue
-            matches.append(m)
-            extracted_markers.append(opt_id)
+        matches, extracted_markers = self._filter_inline_marker_matches(
+            raw_matches,
+            allow_numeric_markers=allow_numeric_markers,
+            prefer_parenthesized=prefer_parenthesized,
+        )
 
         if len(matches) < 2:
             return [], []

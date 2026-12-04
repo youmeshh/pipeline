@@ -296,6 +296,8 @@ class PDFLoader:
         raw_bbox: Any,
         raw_span: Dict[str, Any],
     ) -> RichTextSpan:
+        # Normalize non-breaking spaces (emitted by TrueType Devanagari embeddings) to ASCII space.
+        text_val = text_val.replace("\u00a0", " ")
         font_name = str(raw_span.get("font", ""))
         font_size = float(raw_span.get("size", 10.0))
         flags = int(raw_span.get("flags", 0))
@@ -707,4 +709,147 @@ class PDFLoader:
                 )
 
         return emitted_slices
+
+    @staticmethod
+    def split_spans_at_underline_boxes(
+        page_number: int,
+        spans: List[RichTextSpan],
+        raw_dict: Dict[str, Any],
+        horizontal_lines: List[BoundingBox],
+        y_tolerance: float = 4.5,
+    ) -> List[RichTextSpan]:
+        """
+        Split wide prose `RichTextSpan` objects around partial-width vector underlines or
+        strikethrough lines using character bounding boxes from `raw_dict`, so `"RESILIENT"`
+        inside a whole-line span gets underlined as `__RESILIENT__` instead of the entire sentence.
+        """
+        if not spans or not raw_dict or not horizontal_lines:
+            return spans
+
+        raw_char_spans: List[Tuple[str, Tuple[float, float, float, float], List[Dict[str, Any]]]] = []
+        for block in raw_dict.get("blocks", []):
+            if block.get("type", 0) != 0:
+                continue
+            for line in block.get("lines", []):
+                for rs in line.get("spans", []):
+                    chars = rs.get("chars") or []
+                    if not chars:
+                        continue
+                    txt = (rs.get("text") or "".join(str(c.get("c", "")) for c in chars)).replace("\u00a0", " ")
+                    rb = rs.get("bbox")
+                    if not rb or len(rb) < 4:
+                        c_boxes = [c.get("bbox") for c in chars if c.get("bbox") and len(c.get("bbox")) >= 4]
+                        if not c_boxes:
+                            continue
+                        rb = (
+                            min(float(b[0]) for b in c_boxes),
+                            min(float(b[1]) for b in c_boxes),
+                            max(float(b[2]) for b in c_boxes),
+                            max(float(b[3]) for b in c_boxes),
+                        )
+                    raw_char_spans.append((txt, (float(rb[0]), float(rb[1]), float(rb[2]), float(rb[3])), chars))
+
+        result: List[RichTextSpan] = []
+        for sp in spans:
+            if not sp.text or sp.bbox.width < 12.0:
+                result.append(sp)
+                continue
+
+            sp_mid_y = (sp.bbox.y0 + sp.bbox.y1) / 2.0
+            partial_lines: List[BoundingBox] = []
+            for hl in horizontal_lines:
+                if hl.page_number != page_number:
+                    continue
+                ox0 = max(sp.bbox.x0, hl.x0)
+                ox1 = min(sp.bbox.x1, hl.x1)
+                if (ox1 - ox0) < 4.0:
+                    continue
+                hl_y = (hl.y0 + hl.y1) / 2.0
+                if not (abs(hl_y - sp.bbox.y1) <= y_tolerance or abs(hl_y - sp_mid_y) <= (sp.bbox.height * 0.25)):
+                    continue
+                if (hl.x0 > sp.bbox.x0 + 6.0 or hl.x1 < sp.bbox.x1 - 6.0) and hl.width < (sp.bbox.width * 0.85):
+                    partial_lines.append(hl)
+
+            if not partial_lines:
+                result.append(sp)
+                continue
+
+            sp_norm = sp.text.strip()
+            matched_chars: Optional[List[Dict[str, Any]]] = None
+            for raw_txt, (rx0, ry0, rx1, ry1), chars in raw_char_spans:
+                if abs(ry0 - sp.bbox.y0) <= 2.5 and abs(rx0 - sp.bbox.x0) <= 2.5 and sp_norm in raw_txt:
+                    matched_chars = [
+                        c
+                        for c in chars
+                        if c.get("bbox")
+                        and len(c.get("bbox")) >= 4
+                        and float(c["bbox"][2]) >= sp.bbox.x0 - 1.0
+                        and float(c["bbox"][0]) <= sp.bbox.x1 + 1.0
+                    ]
+                    if len(matched_chars) >= 2:
+                        break
+            if not matched_chars:
+                result.append(sp)
+                continue
+
+            char_tags: List[Tuple[Dict[str, Any], bool]] = []
+            for ch in matched_chars:
+                ch_str = str(ch.get("c", "")).replace("\u00a0", " ")
+                cb = ch.get("bbox")
+                cmid = (float(cb[0]) + float(cb[2])) / 2.0
+                covered = (ch_str.strip() != "") and any((hl.x0 - 1.0) <= cmid <= (hl.x1 + 1.0) for hl in partial_lines)
+                char_tags.append((ch, covered))
+
+            # Preserve spaces strictly between two covered characters inside the same underlined phrase
+            for idx_c in range(1, len(char_tags) - 1):
+                ch_c, cov_c = char_tags[idx_c]
+                if not cov_c and str(ch_c.get("c", "")).replace("\u00a0", " ").strip() == "":
+                    if char_tags[idx_c - 1][1] and char_tags[idx_c + 1][1]:
+                        cb = ch_c.get("bbox")
+                        cmid = (float(cb[0]) + float(cb[2])) / 2.0
+                        if any(hl.x0 <= cmid <= hl.x1 for hl in partial_lines):
+                            char_tags[idx_c] = (ch_c, True)
+
+            if not any(cov for _, cov in char_tags) or all(cov for c, cov in char_tags if str(c.get("c", "")).strip()):
+                result.append(sp)
+                continue
+
+            runs: List[Tuple[bool, List[Dict[str, Any]]]] = []
+            for ch, cov in char_tags:
+                if runs and runs[-1][0] == cov:
+                    runs[-1][1].append(ch)
+                else:
+                    runs.append((cov, [ch]))
+
+            for cov, run_chars in runs:
+                run_txt = "".join(str(c.get("c", "")).replace("\u00a0", " ") for c in run_chars)
+                if not run_txt:
+                    continue
+                r_boxes = [c["bbox"] for c in run_chars]
+                rx0 = min(float(b[0]) for b in r_boxes)
+                ry0 = min(float(b[1]) for b in r_boxes)
+                rx1 = max(float(b[2]) for b in r_boxes)
+                ry1 = max(float(b[3]) for b in r_boxes)
+                result.append(
+                    RichTextSpan(
+                        text=run_txt,
+                        bbox=BoundingBox(
+                            page_number=page_number,
+                            x0=rx0,
+                            y0=ry0,
+                            x1=max(rx0 + 0.5, rx1),
+                            y1=ry1,
+                        ),
+                        font_name=sp.font_name,
+                        font_size=sp.font_size,
+                        is_bold=sp.is_bold,
+                        is_italic=sp.is_italic,
+                        is_underlined=sp.is_underlined,
+                        is_strikethrough=sp.is_strikethrough,
+                        is_superscript=sp.is_superscript,
+                        is_subscript=sp.is_subscript,
+                    )
+                )
+
+        return result
 

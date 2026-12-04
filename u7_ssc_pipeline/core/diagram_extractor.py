@@ -47,14 +47,26 @@ class DiagramExtractor:
         min_dimension_pt: float = 24.0,
         page_width: float = 595.9,
         page_height: float = 842.0,
+        grid_border_boxes: Optional[List[BoundingBox]] = None,
     ) -> List[Tuple[BoundingBox, bool]]:
         """
         Cluster raw vector drawing paths (`page.get_drawings()`) into bounding boxes
         representing distinct diagrams or matrix grids.
-        Clips drawing rects to `[0, page_width] x [0, page_height]` via `PDFLoader.clip_bbox_to_page`
-        and excludes standalone KaTeX Bezier `'c'` radical curves and thin `'re'` fraction bars.
+        Clips drawing rects to `[0, page_width] x [0, page_height]` via `PDFLoader.clip_bbox_to_page`,
+        preserves horizontal table/matrix grid border strokes (`grid_border_boxes`), and
+        excludes standalone KaTeX Bezier `'c'` radical curves and standalone `'re'` fraction bars.
         Returns a list of `(BoundingBox, is_matrix_diagram)`.
         """
+        if grid_border_boxes is None:
+            from core.math_extractor import MathExtractor
+
+            grid_border_boxes = MathExtractor.detect_grid_border_boxes(
+                page_number=page_number,
+                drawings=drawings,
+                page_width=page_width,
+                page_height=page_height,
+            )
+
         raw_boxes: List[BoundingBox] = []
         for d in drawings:
             rect = d.get("rect")
@@ -75,8 +87,17 @@ class DiagramExtractor:
 
             items = d.get("items") or []
             ops = [itm[0] for itm in items if isinstance(itm, (list, tuple)) and len(itm) >= 1]
-            # Exclude standalone thin horizontal fraction bars ('re' or single 'l')
-            if h <= 2.5 and w < 180.0 and ("re" in ops or ops == ["l"]):
+            # Preserve horizontal strokes belonging to a detected matrix/table grid (`Q13`)
+            is_grid_stroke = any(
+                gb.page_number == page_number
+                and abs(clipped.x0 - gb.x0) <= 1.0
+                and abs(clipped.y0 - gb.y0) <= 1.0
+                and abs(clipped.x1 - gb.x1) <= 1.0
+                and abs(clipped.y1 - gb.y1) <= 1.0
+                for gb in grid_border_boxes
+            )
+            # Exclude standalone thin horizontal fraction bars ('re' or single 'l') unless part of a grid
+            if not is_grid_stroke and h <= 2.5 and w < 180.0 and ("re" in ops or ops == ["l"]):
                 continue
             # Exclude standalone KaTeX Bezier radical glyphs ('c' curves with height 5..45pt)
             if "c" in ops and 5.0 <= h <= 45.0 and not (w >= 80.0 and h >= 50.0):
@@ -148,6 +169,54 @@ class DiagramExtractor:
             y1=min(page_height, bbox.y1 + pad_pt),
         )
 
+    def _clamp_diagram_crop_bbox(
+        self,
+        bbox: BoundingBox,
+        is_matrix: bool,
+        target_role: str,
+        page_width: float = 595.0,
+        page_height: float = 842.0,
+        avoid_text_boxes: Optional[List[BoundingBox]] = None,
+        asset_type: str = "",
+    ) -> BoundingBox:
+        """
+        Compute safe crop bounds around a diagram region, using tight padding for
+        matrix grids and embedded rasters while clamping vertically away from text lines (`BUG-P2-02`).
+        """
+        if is_matrix and target_role == "question":
+            x0 = max(0.0, bbox.x0 - 4.0)
+            y0 = max(0.0, bbox.y0 - 2.0)
+            x1 = min(page_width, bbox.x1 + 4.0)
+            y1 = min(page_height, bbox.y1 + 1.5)
+        elif asset_type == "embedded_raster":
+            x0 = max(0.0, bbox.x0 - 1.5)
+            y0 = max(0.0, bbox.y0 - 1.5)
+            x1 = min(page_width, bbox.x1 + 1.5)
+            y1 = min(page_height, bbox.y1 + 1.5)
+        else:
+            base = self.pad_option_crop_bbox(
+                bbox, page_width=page_width, page_height=page_height
+            )
+            x0, y0, x1, y1 = base.x0, base.y0, base.x1, base.y1
+
+        for tb in avoid_text_boxes or []:
+            if tb.page_number != bbox.page_number:
+                continue
+            if tb.x1 < bbox.x0 or tb.x0 > bbox.x1:
+                continue
+            if tb.y1 <= bbox.y0 + 0.5:
+                y0 = min(bbox.y0, max(y0, tb.y1 + 1.2))
+            elif tb.y0 >= bbox.y1 - 0.5:
+                y1 = max(bbox.y1, min(y1, tb.y0 - 1.2))
+
+        return BoundingBox(
+            page_number=bbox.page_number,
+            x0=x0,
+            y0=y0,
+            x1=x1,
+            y1=y1,
+        )
+
     def link_diagrams_to_question(
         self,
         question_number: int,
@@ -156,6 +225,7 @@ class DiagramExtractor:
         candidate_regions: List[Tuple[BoundingBox, str, bool]],
         output_dir: Optional[Path] = None,
         pdf_path: Optional[Path] = None,
+        avoid_text_boxes: Optional[List[BoundingBox]] = None,
     ) -> List[DiagramAsset]:
         """
         Associate candidate image/vector regions `(bbox, asset_type, is_matrix)` on the page
@@ -184,7 +254,13 @@ class DiagramExtractor:
                     target_role = f"option_{opt_id}"
                     break
 
-            padded_bbox = self.pad_option_crop_bbox(reg_bbox)
+            padded_bbox = self._clamp_diagram_crop_bbox(
+                reg_bbox,
+                is_matrix=is_matrix,
+                target_role=target_role,
+                avoid_text_boxes=avoid_text_boxes,
+                asset_type=asset_type,
+            )
             asset_id = f"Q{question_number:03d}_P{reg_bbox.page_number:02d}_{target_role}_{idx}"
             saved_path: Optional[str] = None
             sha256_digest: Optional[str] = None

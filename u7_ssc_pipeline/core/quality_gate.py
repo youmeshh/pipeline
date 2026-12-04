@@ -115,7 +115,7 @@ class ZeroToleranceQualityGate:
             q.question_number: q for q in questions
         }
 
-        # Check for duplicate question numbers, duplicate original numbers, or duplicate question stems
+        # Check for duplicate question numbers, duplicate original numbers, or duplicate (stem, options) pairs
         num_counts = Counter(q.question_number for q in questions)
         orig_counts = Counter(
             q.original_question_number
@@ -123,7 +123,22 @@ class ZeroToleranceQualityGate:
             if q.original_question_number is not None
         )
         stem_counts = Counter(
-            q.text_en.strip().lower() for q in questions if q.text_en.strip()
+            (
+                q.text_en.strip().lower(),
+                tuple(o.text_en.strip().lower() for o in q.options),
+            )
+            for q in questions
+            if q.text_en.strip() and not (q.is_visual or q.image_url or q.diagram_assets)
+        )
+        visual_sig_counts = Counter(
+            (
+                q.text_en.strip().lower(),
+                tuple(sorted(d.sha256_hash for d in q.diagram_assets if d.sha256_hash)),
+            )
+            for q in questions
+            if q.text_en.strip()
+            and (q.is_visual or q.image_url or q.diagram_assets)
+            and any(d.sha256_hash for d in q.diagram_assets)
         )
 
         for res in per_q_results:
@@ -133,10 +148,22 @@ class ZeroToleranceQualityGate:
                 q.original_question_number is not None
                 and orig_counts[q.original_question_number] > 1
             )
+            is_vis_q = bool(q.is_visual or q.image_url or q.diagram_assets)
+            nonvis_sig = (
+                q.text_en.strip().lower(),
+                tuple(o.text_en.strip().lower() for o in q.options),
+            )
             has_dup_stem = bool(
                 q.text_en.strip()
-                and stem_counts[q.text_en.strip().lower()] > 1
+                and not is_vis_q
+                and stem_counts[nonvis_sig] > 1
             )
+            if not has_dup_stem and is_vis_q and q.text_en.strip() and any(d.sha256_hash for d in q.diagram_assets):
+                vis_sig = (
+                    q.text_en.strip().lower(),
+                    tuple(sorted(d.sha256_hash for d in q.diagram_assets if d.sha256_hash)),
+                )
+                has_dup_stem = visual_sig_counts[vis_sig] > 1
             if has_dup_cbt or has_dup_orig or has_dup_stem:
                 res.status = VerificationStatus.DUPLICATE
                 res.blocking_errors.append(

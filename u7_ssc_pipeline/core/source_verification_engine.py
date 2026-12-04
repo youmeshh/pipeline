@@ -33,7 +33,7 @@ from models.verification_result import (
 )
 
 LATEX_RESIDUE_RE = re.compile(
-    r"\\(?:frac|sqrt|times|div|alpha|beta|theta|pi|angle|triangle|cong|leq|geq|neq|pm|cdot|left|right)\b|\$"
+    r"\\(?:frac|sqrt|times|div|alpha|beta|theta|pi|angle|triangle|cong|leq|geq|neq|pm|cdot|left|right)\b|\$\$|\$(?!\s)[^$\n]{1,60}(?<!\s)\$"
 )
 HTML_UNDERLINE_OR_TAG_RE = re.compile(
     r"</?(?:u|b|i|s|strike|ins|del|span|div)\b[^>]*>", re.IGNORECASE

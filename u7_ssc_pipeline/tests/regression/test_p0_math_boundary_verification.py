@@ -824,6 +824,199 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
         )
         self.assertEqual(len(q13_grid_boxes), 7)
 
+        # (d) Round-3 + BUG-P2-02 Fixes: thin 3x3 matrix grid clusters properly with clamped bounds & wrapped prose hyphen stays intact
+        full_3x3_matrix = [
+            # Vertical strokes across 4 column dividers
+            {"rect": (16.5, 695.5, 17.2, 709.8), "items": [("re",)]},
+            {"rect": (30.0, 695.5, 30.8, 709.8), "items": [("re",)]},
+            {"rect": (43.5, 695.5, 44.2, 709.8), "items": [("re",)]},
+            {"rect": (57.8, 695.5, 58.5, 709.8), "items": [("re",)]},
+            {"rect": (16.5, 709.8, 17.2, 723.2), "items": [("re",)]},
+            {"rect": (30.0, 709.8, 30.8, 723.2), "items": [("re",)]},
+            {"rect": (43.5, 709.8, 44.2, 723.2), "items": [("re",)]},
+            {"rect": (57.8, 709.8, 58.5, 723.2), "items": [("re",)]},
+            {"rect": (16.5, 723.2, 17.2, 736.8), "items": [("re",)]},
+            {"rect": (30.0, 723.2, 30.8, 736.8), "items": [("re",)]},
+            {"rect": (43.5, 723.2, 44.2, 736.8), "items": [("re",)]},
+            {"rect": (57.8, 723.2, 58.5, 736.8), "items": [("re",)]},
+            # Horizontal thin 're' borders across 4 row dividers (12 strokes)
+            {"rect": (16.5, 695.5, 30.8, 696.2), "items": [("re",)]},
+            {"rect": (30.8, 695.5, 44.2, 696.2), "items": [("re",)]},
+            {"rect": (44.2, 695.5, 58.5, 696.2), "items": [("re",)]},
+            {"rect": (16.5, 709.0, 30.8, 709.8), "items": [("re",)]},
+            {"rect": (30.8, 709.0, 44.2, 709.8), "items": [("re",)]},
+            {"rect": (44.2, 709.0, 58.5, 709.8), "items": [("re",)]},
+            {"rect": (16.5, 722.5, 30.8, 723.2), "items": [("re",)]},
+            {"rect": (30.8, 722.5, 44.2, 723.2), "items": [("re",)]},
+            {"rect": (44.2, 722.5, 58.5, 723.2), "items": [("re",)]},
+            {"rect": (16.5, 736.0, 30.8, 736.8), "items": [("re",)]},
+            {"rect": (30.8, 736.0, 44.2, 736.8), "items": [("re",)]},
+            {"rect": (44.2, 736.0, 58.5, 736.8), "items": [("re",)]},
+        ]
+        de = DiagramExtractor(self.config)
+        mat_clusters = de.cluster_vector_drawings(page_number=2, drawings=full_3x3_matrix)
+        self.assertEqual(len(mat_clusters), 1)
+        mat_box, is_mat = mat_clusters[0]
+        self.assertTrue(is_mat)
+        self.assertAlmostEqual(mat_box.x0, 16.5)
+        self.assertAlmostEqual(mat_box.y0, 695.5)
+        self.assertAlmostEqual(mat_box.x1, 58.5)
+        self.assertAlmostEqual(mat_box.y1, 736.8)
+
+        clamped_mat = de._clamp_diagram_crop_bbox(
+            mat_box,
+            is_matrix=True,
+            target_role="question",
+            avoid_text_boxes=[
+                BoundingBox(2, 16.5, 681.3, 324.0, 691.6),
+                BoundingBox(2, 16.5, 738.6, 576.5, 750.9),
+            ],
+        )
+        self.assertGreaterEqual(clamped_mat.y0, 692.8)
+        self.assertLessEqual(clamped_mat.y1, 737.4)
+
+        hyphen_res = self.math_extractor.normalize_math_to_unicode(
+            "either row-wise or column- wise. Also check a- b, 2x- y, and 5- 3."
+        )
+        self.assertNotIn("column − wise", hyphen_res.normalized_text)
+        self.assertIn("a − b", hyphen_res.normalized_text)
+        self.assertIn("2x − y", hyphen_res.normalized_text)
+        self.assertIn("5 − 3", hyphen_res.normalized_text)
+
+        # (e) BUG-P2-02: Partial-span underline split preserves spaces outside underlined word (`RESILIENT`)
+        raw_line_dict = {
+            "blocks": [
+                {
+                    "type": 0,
+                    "lines": [
+                        {
+                            "spans": [
+                                {
+                                    "text": "Select RESILIENT now.",
+                                    "bbox": (32.0, 410.0, 200.0, 421.0),
+                                    "font": "Helvetica",
+                                    "size": 11.0,
+                                    "flags": 0,
+                                    "chars": [
+                                        {"c": ch, "bbox": (32.0 + k * 8.0, 410.0, 39.5 + k * 8.0, 421.0)}
+                                        for k, ch in enumerate("Select RESILIENT now.")
+                                    ],
+                                }
+                            ]
+                        }
+                    ],
+                }
+            ]
+        }
+        base_spans = self.loader.parse_spans_from_raw_dict(1, raw_line_dict)
+        # Underline covers only "RESILIENT" (chars 7..15 => x=88..160)
+        hl_box = BoundingBox(1, 88.0, 421.2, 160.0, 422.0)
+        split_spans = self.loader.split_spans_at_underline_boxes(1, base_spans, raw_line_dict, [hl_box])
+        marked_spans = RichTextDetector().detect_vector_underlines_on_spans(split_spans, [hl_box])
+        formatted_u, _ = RichTextDetector().apply_flutter_rich_markers_to_spans(marked_spans)
+        self.assertEqual(formatted_u, "Select __RESILIENT__ now.")
+
+        # (f) Multi-shift fixes: (1) parenthesized options ignore 'E.'/'F.' sentence initials,
+        # (2) 'direction ...' is not treated as PASSAGE_START_RE, (3) coding-decoding spaced '$'
+        # stays untouched and passes SourceVerificationEngine, (4) distinct visual diagrams are not duplicates
+        line_r1 = ReconstructedLine(
+            2,
+            "(A) E is granddaughter of H. (E, H की पोती है।) (B) C is daughter-in-law of F. (C, F की बहू है।)",
+            BoundingBox(2, 21.8, 517.3, 463.1, 529.5),
+        )
+        line_r2 = ReconstructedLine(
+            2,
+            "(C) F is mother of E. (F, E की माँ है।) (D) D is son of G. (D, G का बेटा है।)",
+            BoundingBox(2, 21.8, 533.1, 415.4, 545.3),
+        )
+        _, s1_q9_opts, _ = OptionParser().split_question_and_options(
+            [
+                ReconstructedLine(2, "Which option is not correct?", BoundingBox(2, 21.8, 490.0, 300.0, 502.0)),
+                line_r1,
+                line_r2,
+                ReconstructedLine(2, "Correct Ans: C", BoundingBox(2, 500.0, 533.1, 575.0, 545.0)),
+            ],
+            question_number=9,
+        )
+        self.assertEqual([o.option_id for o in s1_q9_opts], ["A", "B", "C", "D"])
+        self.assertIn("daughter-in-law of F.", s1_q9_opts[1].text_en)
+
+        clock_blocks = LayoutAnalyzer().segment_lines_into_blocks(
+            [
+                ReconstructedLine(1, "4102. What is the angle at 1:24 pm taken in a clockwise", BoundingBox(1, 21.8, 295.0, 569.9, 307.0)),
+                ReconstructedLine(1, "direction from the hour hand?", BoundingBox(1, 16.5, 307.3, 145.2, 318.1)),
+                ReconstructedLine(1, "(A) 180° (B) 82° (C) 102° (D) 95° Correct Ans: C", BoundingBox(1, 21.8, 337.3, 573.0, 348.1)),
+            ]
+        )
+        self.assertEqual(len(clock_blocks), 1)
+        self.assertIn("direction from the hour hand?", clock_blocks[0].raw_text)
+
+        dollar_norm = self.math_extractor.normalize_math_to_unicode("3. M $ N means M is father; check C % B @ F $ E.")
+        self.assertIn("M $ N", dollar_norm.normalized_text)
+        self.assertIn("F $ E", dollar_norm.normalized_text)
+
+        # (g) Same short prompt ("Identify the misspelt word.") with different option sets must NOT trigger false DUPLICATE
+        from core.quality_gate import ZeroToleranceQualityGate
+        q_sp1 = ExtractedQuestion(
+            question_id="SP1",
+            question_number=1,
+            original_question_number=91,
+            original_number_label="Q.91",
+            reading_order_index=1,
+            section_id="SEC_4_ENGLISH",
+            section_name="English Comprehension",
+            language_mode=LanguageMode.ENGLISH_ONLY,
+            source_filename="s.pdf",
+            source_sha256="a" * 64,
+            source_page=1,
+            question_bbox=BoundingBox(1, 20.0, 50.0, 420.0, 80.0),
+            raw_text_en="Identify the misspelt word.",
+            text_en="Identify the misspelt word.",
+            native_extracted_text="Identify the misspelt word.",
+            raw_source_lines=[
+                ReconstructedLine(1, "Identify the misspelt word.", BoundingBox(1, 20.0, 50.0, 220.0, 62.0)),
+                ReconstructedLine(1, "(A) Redolant (B) Paroxysm (C) Inchoate (D) Pulchritude Correct Ans: A", BoundingBox(1, 20.0, 65.0, 420.0, 77.0)),
+            ],
+            options=[
+                ExtractedOption("A", "Redolant", "Redolant", None, None, True),
+                ExtractedOption("B", "Paroxysm", "Paroxysm", None, None, False),
+                ExtractedOption("C", "Inchoate", "Inchoate", None, None, False),
+                ExtractedOption("D", "Pulchritude", "Pulchritude", None, None, False),
+            ],
+            answer_evidence=AnswerEvidence(1, ["A"], AnswerSourceType.OFFICIAL_PDF_HIGHLIGHT, "Correct Ans: A", 1.0),
+        )
+        q_sp2 = ExtractedQuestion(
+            question_id="SP2",
+            question_number=2,
+            original_question_number=92,
+            original_number_label="Q.92",
+            reading_order_index=2,
+            section_id="SEC_4_ENGLISH",
+            section_name="English Comprehension",
+            language_mode=LanguageMode.ENGLISH_ONLY,
+            source_filename="s.pdf",
+            source_sha256="a" * 64,
+            source_page=1,
+            question_bbox=BoundingBox(1, 20.0, 150.0, 420.0, 180.0),
+            raw_text_en="Identify the misspelt word.",
+            text_en="Identify the misspelt word.",
+            native_extracted_text="Identify the misspelt word.",
+            raw_source_lines=[
+                ReconstructedLine(1, "Identify the misspelt word.", BoundingBox(1, 20.0, 150.0, 220.0, 162.0)),
+                ReconstructedLine(1, "(A) Sobriquett (B) Anachronism (C) Elucubrate (D) Peremptory Correct Ans: A", BoundingBox(1, 20.0, 165.0, 420.0, 177.0)),
+            ],
+            options=[
+                ExtractedOption("A", "Sobriquett", "Sobriquett", None, None, True),
+                ExtractedOption("B", "Anachronism", "Anachronism", None, None, False),
+                ExtractedOption("C", "Elucubrate", "Elucubrate", None, None, False),
+                ExtractedOption("D", "Peremptory", "Peremptory", None, None, False),
+            ],
+            answer_evidence=AnswerEvidence(2, ["A"], AnswerSourceType.OFFICIAL_PDF_HIGHLIGHT, "Correct Ans: A", 1.0),
+        )
+        sp_vers, _ = ZeroToleranceQualityGate(self.config).evaluate_shift([q_sp1, q_sp2], "s.pdf", "a" * 64, expected_total_questions=2)
+        self.assertNotIn(VerificationStatus.DUPLICATE, [v.status for v in sp_vers])
+        self.assertEqual([v.status for v in sp_vers], [VerificationStatus.VERIFIED, VerificationStatus.VERIFIED])
+
     @unittest.skipUnless(
         PILOT_PDF.exists(),
         f"Real pilot PDF not present at {PILOT_PDF}; skipping local Windows real-PDF regression check.",
@@ -855,12 +1048,19 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
             self.assertTrue(q5_opts["C"].is_correct)
             self.assertEqual(v_by_num[5].status, VerificationStatus.VERIFIED)
 
-            # Q13: Genuine visual matrix diagram retains image_url, clean prose stem (no 'wi / 3se' or 'column − ify'), zero underline warnings
+            # Q13: Genuine visual matrix diagram retains image_url, clean prose stem (no 'wi / 3se', 'column − ify', or 'column − wise'), zero underline warnings
             q13 = q_by_num[13]
             self.assertIsNotNone(q13.image_url)
+            self.assertGreaterEqual(len(q13.diagram_assets), 1)
+            self.assertTrue(q13.diagram_assets[0].is_matrix_diagram)
             self.assertNotIn("wi / 3se", q13.text_en)
             self.assertNotIn("column − ify", q13.text_en)
+            self.assertNotIn("column − wise", q13.text_en)
             self.assertIn("Identify this pattern", q13.text_en)
+            self.assertTrue(
+                artifact.schema_validation.is_valid,
+                f"Schema validation errors: {artifact.schema_validation.errors}",
+            )
             self.assertFalse(
                 any("underline" in w.lower() for w in v_by_num[13].review_warnings)
             )

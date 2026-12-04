@@ -67,7 +67,7 @@ QUESTION_START_RE = re.compile(
 )
 
 PASSAGE_START_RE = re.compile(
-    r"^\s*(?:Comprehension\s*:?|Directions?\s*(?:\(\s*Q\.?\s*\d+\s*[-–to]+\s*\d+\s*\))?\s*:?|Read\s+the\s+given\s+passage\s+and\s+answer|निम्नलिखित\s+गद्यांश\s+को\s+पढ़कर)",
+    r"^\s*(?:Comprehension(?:\s*[:\-–]|\s*\(\s*Q|\s*$)|Directions?\s*(?:\(\s*Q\.?\s*\d+\s*[-–to]+\s*\d+\s*\)\s*:?|\s*[:\-–]|\s*$)|Read\s+the\s+(?:given\s+)?passage\s+and\s+answer|निम्नलिखित\s+गद्यांश\s+को\s+पढ़कर)",
     re.IGNORECASE,
 )
 

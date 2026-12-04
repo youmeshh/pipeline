@@ -355,13 +355,24 @@ class TestPilot20261001Shift1Regressions(unittest.TestCase):
         except ImportError:
             has_fitz = False
 
+        deva_font_candidates = [
+            Path("C:/Windows/Fonts/Nirmala.ttf"),
+            Path("C:/Windows/Fonts/mangal.ttf"),
+            Path("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf"),
+            Path("/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf"),
+        ]
+        deva_font_path = next((p for p in deva_font_candidates if p.exists()), None)
+        use_real_fitz = has_fitz and (deva_font_path is not None)
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir)
             pdf_file = tmp_path / "ssc_cgl_oct_1_2026_shift1_real_sample.pdf"
 
-            if has_fitz:
+            if use_real_fitz:
                 import fitz  # type: ignore
 
+                assert deva_font_path is not None
+                deva_font = str(deva_font_path)
                 doc = fitz.open()
                 page = doc.new_page(width=595, height=842)
                 page.insert_text((36, 42), "Your Personal Exams Guide - 01 Oct 2026 Shift 1", fontsize=10)
@@ -370,15 +381,15 @@ class TestPilot20261001Shift1Regressions(unittest.TestCase):
                 page.insert_text((32, 115), "201. Consider the following statements regarding weight:", fontsize=11)
                 page.insert_text((48, 132), "1. Packet A weighs 10 gram", fontsize=10)
                 page.insert_text((48, 147), "2. Packet B weighs 10 gram", fontsize=10)
-                page.insert_text((32, 158), "भार के संबंध में निम्नलिखित कथनों पर विचार करें:", fontsize=10)
-                page.insert_text((36, 168), "(A) Rs. 1080 (1080 रुपये)", fontsize=10)
-                page.insert_text((240, 167.6), "(B) Rs. 1240 (1240 रुपये)", fontsize=10)
-                page.insert_text((36, 188), "(C) Rs. 1420 (1420 रुपये)", fontsize=10)
-                page.insert_text((240, 188), "(D) Rs. 1680 (1680 रुपये)", fontsize=10)
+                page.insert_text((32, 158), "भार के संबंध में निम्नलिखित कथनों पर विचार करें:", fontfile=deva_font, fontname="deva", fontsize=10)
+                page.insert_text((36, 168), "(A) Rs. 1080 (1080 रुपये)", fontfile=deva_font, fontname="deva", fontsize=10)
+                page.insert_text((240, 167.6), "(B) Rs. 1240 (1240 रुपये)", fontfile=deva_font, fontname="deva", fontsize=10)
+                page.insert_text((36, 188), "(C) Rs. 1420 (1420 रुपये)", fontfile=deva_font, fontname="deva", fontsize=10)
+                page.insert_text((240, 188), "(D) Rs. 1680 (1680 रुपये)", fontfile=deva_font, fontname="deva", fontsize=10)
                 page.insert_text((500, 188), "Correct Ans: B", fontsize=10)
 
                 page.insert_text((32, 225), "202. Study the given matrix figure and find the missing number:", fontsize=11)
-                page.insert_text((32, 236), "दी गई आव्यूह आकृति का अध्ययन करें और लुप्त संख्या ज्ञात करें:", fontsize=10)
+                page.insert_text((32, 236), "दी गई आव्यूह आकृति का अध्ययन करें और लुप्त संख्या ज्ञात करें:", fontfile=deva_font, fontname="deva", fontsize=10)
                 for r in range(4):
                     for c in range(5):
                         rx0 = 120.0 + c * 18.0
@@ -422,7 +433,7 @@ class TestPilot20261001Shift1Regressions(unittest.TestCase):
 
             pipeline = U7SSCPipeline(cfg)
 
-            if not has_fitz:
+            if not use_real_fitz:
                 # Provide the exact PyMuPDF raw page dictionary structure (with Type3 bold, vector rects,
                 # vector underline, row jitter, and page chrome) so process_pdf_file() runs its full page loop!
                 matrix_drawings = [
