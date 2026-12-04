@@ -41,7 +41,7 @@ from config import PipelineConfig, configure_structured_logger
 from core.answer_key_verifier import AnswerKeyVerifier
 from core.diagram_extractor import DiagramExtractor
 from core.hybrid_router import HybridExtractionRouter, QuestionRoutingDecision
-from core.layout_analyzer import LayoutAnalyzer, PageRegionBlock
+from core.layout_analyzer import LayoutAnalyzer, PageRegionBlock, QUESTION_START_RE
 from core.math_extractor import MathExtractor
 from core.ocr_engine import ModularOCREngine
 from core.pdf_classifier import PDFClassifier
@@ -272,6 +272,134 @@ class U7SSCPipeline:
             report_paths=report_paths,
             cbt_output_path=cbt_output_path,
         )
+
+    def _apply_document_language_governance(
+        self,
+        questions: List[ExtractedQuestion],
+        explanations: Optional[Dict[int, str]] = None,
+    ) -> None:
+        """
+        Infer shift-wide language mode for pure English-only or Hindi-only sheets (such as
+        Official TCS response sheets and single-language Tier-2 papers) without relaxing
+        bilingual enforcement on truly bilingual Prepp/Testbook papers, and attach any
+        extracted Testbook explanations (`explanation_en` / `explanation_hi`).
+        """
+        dev_re = re.compile(r"[\u0900-\u097F]")
+        lat_word_re = re.compile(r"[A-Za-z]{4,}")
+        en_comprehension_re = re.compile(
+            r"\b(?:synonym|antonym|idiom|one[- ]word substitute|passive voice|indirect speech|"
+            r"reported speech|grammatical error|correctly spelt|wrongly spelt|misspelt|"
+            r"close passage|cloze passage|read the passage)\b",
+            re.IGNORECASE,
+        )
+
+        non_en_qs = [
+            q
+            for q in questions
+            if q.section_id != "SEC_4_ENGLISH"
+            and not q.section_name.strip().lower().startswith("english")
+        ]
+
+        dev_q_count = 0
+        en_prose_q_count = 0
+        for q in non_en_qs:
+            q_blob = f"{q.text_en or ''} {q.text_hi or ''} " + " ".join(
+                f"{o.text_en or ''} {o.text_hi or ''}" for o in q.options
+            )
+            if dev_re.search(q_blob):
+                dev_q_count += 1
+            if len(lat_word_re.findall(q.text_en or "")) >= 2:
+                en_prose_q_count += 1
+
+        is_shift_pure_english = bool(non_en_qs) and dev_q_count == 0
+        is_shift_non_en_hindi_only = (
+            bool(non_en_qs)
+            and dev_q_count >= max(1, len(non_en_qs) // 2)
+            and en_prose_q_count <= max(1, len(non_en_qs) // 10)
+        )
+
+        for q in questions:
+            if explanations:
+                expl_raw = explanations.get(q.question_number) or (
+                    explanations.get(q.original_question_number)
+                    if q.original_question_number is not None
+                    else None
+                )
+                if expl_raw:
+                    expl_en, expl_hi = self.text_extractor.split_bilingual_text(expl_raw)
+                    primary_expl = expl_hi or expl_en if dev_re.search(expl_raw) and not expl_en.strip() else expl_en
+                    max_expl_len = max(500, self.config.quality.max_explanation_length - 40)
+                    if primary_expl and len(primary_expl) > max_expl_len:
+                        primary_expl = primary_expl[:max_expl_len].rstrip() + "..."
+                    q.explanation_en = primary_expl
+                    if expl_hi and expl_hi.strip() != (q.explanation_en or "").strip():
+                        if len(expl_hi) > max_expl_len:
+                            expl_hi = expl_hi[:max_expl_len].rstrip() + "..."
+                        q.explanation_hi = expl_hi
+
+            if q.section_id == "SEC_4_ENGLISH" or q.section_name.strip().lower().startswith("english"):
+                q.language_mode = LanguageMode.ENGLISH_ONLY
+                q.raw_text_hi = None
+                q.text_hi = None
+                for o in q.options:
+                    o.raw_text_hi = None
+                    o.text_hi = None
+                continue
+
+            q_blob = f"{q.text_en or ''} {q.text_hi or ''} " + " ".join(
+                f"{o.text_en or ''} {o.text_hi or ''}" for o in q.options
+            )
+            if q.section_id == "SEC_4_MIXED" and not dev_re.search(q_blob) and en_comprehension_re.search(q.text_en or ""):
+                q.language_mode = LanguageMode.ENGLISH_ONLY
+                q.raw_text_hi = None
+                q.text_hi = None
+                for o in q.options:
+                    o.raw_text_hi = None
+                    o.text_hi = None
+                continue
+
+            if is_shift_pure_english:
+                q.language_mode = LanguageMode.ENGLISH_ONLY
+                q.raw_text_hi = None
+                q.text_hi = None
+                for o in q.options:
+                    o.raw_text_hi = None
+                    o.text_hi = None
+            elif is_shift_non_en_hindi_only and dev_re.search(q_blob):
+                q.language_mode = LanguageMode.HINDI_ONLY
+                # Rebuild unified Hindi + numeric text into `text_en` (and `raw_text_en`) so Hindi
+                # prose isn't stranded in `text_hi` when a question also has pure numeric lines (`(213, 157)`).
+                if q.raw_source_lines:
+                    stem_raw_lines, _, _ = self.question_parser.option_parser.split_question_and_options(
+                        q.raw_source_lines,
+                        question_number=q.question_number,
+                        force_english_only=True,
+                    )
+                    if stem_raw_lines:
+                        first_txt = QUESTION_START_RE.sub(lambda m: m.group(4) or "", stem_raw_lines[0].text.strip(), count=1).strip() if stem_raw_lines else ""
+                        rebuilt_parts = ([first_txt] if first_txt else []) + [
+                            ln.text.strip() for ln in stem_raw_lines[1:] if ln.text.strip()
+                        ]
+                        unified_stem = "\n".join(rebuilt_parts).strip()
+                        if unified_stem and dev_re.search(unified_stem):
+                            q.raw_text_en = unified_stem
+                            q.text_en = unified_stem
+                elif q.text_hi and (q.text_hi not in (q.text_en or "")):
+                    combined_raw = "\n".join(p for p in (q.raw_text_hi, q.raw_text_en) if p)
+                    combined_txt = "\n".join(p for p in (q.text_hi, q.text_en) if p)
+                    q.raw_text_en = combined_raw or q.raw_text_en
+                    q.text_en = combined_txt or q.text_en
+                q.raw_text_hi = None
+                q.text_hi = None
+                for o in q.options:
+                    if o.text_hi and dev_re.search(o.text_hi):
+                        if not o.text_en or not dev_re.search(o.text_en):
+                            joined_opt_raw = "\n".join(p for p in (o.raw_text_hi, o.raw_text_en) if p and p != o.raw_text_hi) if o.raw_text_en else (o.raw_text_hi or o.raw_text_en)
+                            joined_opt = "\n".join(p for p in (o.text_hi, o.text_en) if p and p != o.text_hi) if o.text_en else (o.text_hi or o.text_en)
+                            o.raw_text_en = joined_opt_raw or o.raw_text_hi or o.raw_text_en
+                            o.text_en = joined_opt or o.text_hi or o.text_en
+                    o.raw_text_hi = None
+                    o.text_hi = None
 
     def _bind_page_diagrams_and_katex_crops_to_questions(
         self,
@@ -606,6 +734,7 @@ class U7SSCPipeline:
         if doc_meta.overall_category in (
             PDFCategory.CORRUPTED_OR_INCOMPLETE,
             PDFCategory.NOTICE_OR_NON_EXAM,
+            PDFCategory.ANSWER_KEY_ONLY,
         ):
             logger.warning(
                 "PDF '%s' classified as %s; skipping question extraction.",
@@ -765,6 +894,29 @@ class U7SSCPipeline:
                 if has_genuine_denom_below or (not is_prose_underline and has_katex_near):
                     p_bars.append(bar)
 
+            # Filter `p_rads` on non-KaTeX pages so outline-font decorative glyph curves
+            # (e.g. Testbook 'Test', 'a.'..'d.', currency/bullet paths) are never mistaken for vector radicals.
+            if not page_cls.has_katex_or_math_fonts and p_rads:
+                p_rads = [
+                    rb
+                    for rb in p_rads
+                    if (
+                        rb.width >= 18.0
+                        and any(
+                            sp.bbox.page_number == p_num
+                            and not (sp.bbox.x1 < rb.x0 or sp.bbox.x0 > rb.x1 or sp.bbox.y1 < rb.y0 or sp.bbox.y0 > rb.y1)
+                            and ("\u200b" in sp.text or any(ch.isdigit() for ch in sp.text))
+                            for sp in direct_spans
+                        )
+                        and not any(
+                            sp.bbox.page_number == p_num
+                            and not (sp.bbox.x1 < rb.x0 - 2.0 or sp.bbox.x0 > rb.x1 + 2.0 or sp.bbox.y1 < rb.y0 - 2.0 or sp.bbox.y0 > rb.y1 + 2.0)
+                            and sp.text.strip().lower() in ("a.", "b.", "c.", "d.", "1.", "2.", "3.", "4.", "test")
+                            for sp in direct_spans
+                        )
+                    )
+                ]
+
             page_radical_boxes[p_num] = p_rads
             page_fraction_bars[p_num] = p_bars
 
@@ -815,19 +967,31 @@ class U7SSCPipeline:
                 PDFCategory.IMAGE_ONLY,
                 PDFCategory.HYBRID,
             ) and self.ocr_engine.capabilities.has_any_ocr:
-                png_bytes = self.loader.render_page_region_png_bytes(path, p_num)
+                ocr_dpi = self.config.resources.render_dpi or 200
+                coord_scale = 72.0 / float(ocr_dpi)
+                png_bytes = self.loader.render_page_region_png_bytes(path, p_num, dpi=ocr_dpi)
                 ocr_results = self.ocr_engine.run_ocr_on_png_bytes(png_bytes, p_num)
                 ocr_reconstructed = [
                     ReconstructedLine(
                         page_number=p_num,
                         text=r.text,
-                        bbox=r.bbox,
+                        bbox=BoundingBox(
+                            page_number=p_num,
+                            x0=r.bbox.x0 * coord_scale,
+                            y0=r.bbox.y0 * coord_scale,
+                            x1=r.bbox.x1 * coord_scale,
+                            y1=r.bbox.y1 * coord_scale,
+                        ),
                     )
                     for r in ocr_results
                 ]
-                page_lines = self.text_extractor.merge_hybrid_text_and_ocr(
-                    direct_lines, ocr_reconstructed
-                )
+                if page_cls.has_corrupted_cmap:
+                    # On corrupted ToUnicode CMap pages (e.g. broken Hindi CID), prefer OCR over garbled native spans
+                    page_lines = ocr_reconstructed or direct_lines
+                else:
+                    page_lines = self.text_extractor.merge_hybrid_text_and_ocr(
+                        direct_lines, ocr_reconstructed
+                    )
 
             all_lines.extend(page_lines)
 
@@ -863,14 +1027,25 @@ class U7SSCPipeline:
                 raw_b = img_entry.get("bbox")
                 if raw_b and len(raw_b) == 4:
                     ib = BoundingBox(p_num, float(raw_b[0]), float(raw_b[1]), float(raw_b[2]), float(raw_b[3]))
-                    if ib.width >= 20.0 and ib.height >= 20.0 and ib.y0 >= 50.0 and ib.y1 <= 855.0:
+                    if (
+                        ((ib.width >= 26.0 and ib.height >= 8.0) or (ib.width >= 18.0 and ib.height >= 20.0))
+                        and not (ib.width <= 24.0 and ib.height <= 18.0)
+                        and ib.y0 >= 3.0
+                        and ib.y1 <= 855.0
+                    ):
                         regions.append((ib, "embedded_raster", False))
             if regions:
                 page_candidate_regions[p_num] = regions
 
+        # Extract Testbook/mock Answers + Explanations appendix (if present) so it feeds
+        # `external_answer_table` instead of creating spurious post-exam question blocks.
+        cleaned_lines, testbook_answer_table, testbook_explanations = (
+            self.layout_analyzer.split_testbook_questions_and_answers(all_lines)
+        )
+
         blocks: List[PageRegionBlock] = (
             self.layout_analyzer.segment_lines_into_blocks(
-                all_lines,
+                cleaned_lines,
                 initial_section=active_sec,
                 page_fraction_bars=page_fraction_bars,
                 page_radical_boxes=page_radical_boxes,
@@ -890,6 +1065,10 @@ class U7SSCPipeline:
             page_radical_boxes=page_radical_boxes,
         )
 
+        # Normalize document-level language mode for single-language TCS/Testbook sheets
+        # (ENGLISH_ONLY or HINDI_ONLY) while preserving strict BILINGUAL_EN_HI on bilingual papers.
+        self._apply_document_language_governance(questions, testbook_explanations)
+
         # Bind vector matrix diagrams, non-watermark embedded images, stem math crops, and exact-column option crops
         diagram_dir = self.config.paths.output_cbt_dir / "assets" / Path(doc_meta.filename).stem
         self._bind_page_diagrams_and_katex_crops_to_questions(
@@ -907,6 +1086,7 @@ class U7SSCPipeline:
             doc_metadata=doc_meta,
             questions=questions,
             expected_total_questions=expected_total_questions,
+            external_answer_table=testbook_answer_table or None,
             write_outputs=True,
         )
 

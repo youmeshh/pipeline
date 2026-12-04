@@ -335,6 +335,14 @@ class PDFLoader:
         is_underlined = bool(raw_span.get("is_underlined", False))
         is_strike = bool(raw_span.get("is_strikethrough", False))
         is_sub = bool(raw_span.get("is_subscript", False))
+        raw_color = raw_span.get("color")
+        color_rgb: Optional[Tuple[int, int, int]] = None
+        if isinstance(raw_color, int):
+            color_rgb = (
+                (raw_color >> 16) & 255,
+                (raw_color >> 8) & 255,
+                raw_color & 255,
+            )
 
         bbox = BoundingBox(
             page_number=page_number,
@@ -354,6 +362,7 @@ class PDFLoader:
             is_strikethrough=is_strike,
             is_superscript=is_super,
             is_subscript=is_sub,
+            color_rgb=color_rgb,
         )
 
     @staticmethod

@@ -20,6 +20,7 @@ class PDFCategory(str, Enum):
     HYBRID = "HYBRID"
     CORRUPTED_OR_INCOMPLETE = "CORRUPTED_OR_INCOMPLETE"
     NOTICE_OR_NON_EXAM = "NOTICE_OR_NON_EXAM"
+    ANSWER_KEY_ONLY = "ANSWER_KEY_ONLY"
     UNKNOWN = "UNKNOWN"
 
 
@@ -38,6 +39,7 @@ class PageClassification:
     image_coverage_ratio: float = 0.0
     has_katex_or_math_fonts: bool = False
     has_devanagari_unicode: bool = False
+    has_corrupted_cmap: bool = False
     detected_fonts: List[str] = field(default_factory=list)
     recommended_method: str = "pymupdf_spans"
     notes: List[str] = field(default_factory=list)

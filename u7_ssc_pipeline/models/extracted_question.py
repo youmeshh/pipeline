@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 class ExtractionMethod(str, Enum):
@@ -93,6 +93,7 @@ class RichTextSpan:
     is_superscript: bool = False
     is_subscript: bool = False
     ocr_confidence: Optional[float] = None
+    color_rgb: Optional[Tuple[int, int, int]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)

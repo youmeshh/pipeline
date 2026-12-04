@@ -248,11 +248,34 @@ class DiagramExtractor:
 
             idx += 1
             target_role = "question"
-            # Determine if this graphic belongs specifically to Option A, B, C, or D
-            for opt_id, opt_box in option_bboxes.items():
-                if self._boxes_close_or_overlapping(reg_bbox, opt_box, margin=14.0):
-                    target_role = f"option_{opt_id}"
-                    break
+            # Determine if this graphic belongs specifically to Option A, B, C, or D.
+            # If the graphic sits cleanly above ALL option rows (`reg_bbox.y1 <= min_opt_y0 - 1.5`
+            # and `reg_bbox.y0 < min_opt_y0 - 8.0`), it belongs to the question stem (`2019 Statistics`).
+            # Otherwise pick the nearest option box by Euclidean center distance.
+            min_opt_y0 = min(
+                (ob.y0 for ob in option_bboxes.values() if ob.page_number == reg_bbox.page_number),
+                default=None,
+            )
+            sits_strictly_above_options = (
+                min_opt_y0 is not None
+                and reg_bbox.y1 <= (min_opt_y0 - 1.5)
+                and reg_bbox.y0 < (min_opt_y0 - 8.0)
+            )
+            if not sits_strictly_above_options:
+                best_opt_id: Optional[str] = None
+                best_dist = float("inf")
+                reg_cx = (reg_bbox.x0 + reg_bbox.x1) / 2.0
+                reg_cy = (reg_bbox.y0 + reg_bbox.y1) / 2.0
+                for opt_id, opt_box in option_bboxes.items():
+                    if self._boxes_close_or_overlapping(reg_bbox, opt_box, margin=16.0):
+                        opt_cx = (opt_box.x0 + opt_box.x1) / 2.0
+                        opt_cy = (opt_box.y0 + opt_box.y1) / 2.0
+                        dist = ((reg_cx - opt_cx) ** 2 + (reg_cy - opt_cy) ** 2) ** 0.5
+                        if dist < best_dist:
+                            best_dist = dist
+                            best_opt_id = opt_id
+                if best_opt_id is not None:
+                    target_role = f"option_{best_opt_id}"
 
             padded_bbox = self._clamp_diagram_crop_bbox(
                 reg_bbox,

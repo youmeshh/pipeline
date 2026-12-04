@@ -115,13 +115,28 @@ class ZeroToleranceQualityGate:
             q.question_number: q for q in questions
         }
 
-        # Check for duplicate question numbers, duplicate original numbers, or duplicate (stem, options) pairs
+        # Check for duplicate question numbers, duplicate original numbers within the same section occurrence
+        # (Official TCS resets Q.1..Q.25 across each Section), or duplicate (stem, options) pairs
         num_counts = Counter(q.question_number for q in questions)
-        orig_counts = Counter(
-            q.original_question_number
-            for q in questions
-            if q.original_question_number is not None
-        )
+        section_occ_keys: Dict[int, Tuple[int, str, int]] = {}
+        sec_occ_idx = 0
+        prev_sec_key: Optional[str] = None
+        prev_orig_num: Optional[int] = None
+        for q in sorted(questions, key=lambda item: item.question_number):
+            sec_k = q.section_id or "UNKNOWN"
+            orig_k = q.original_question_number
+            if (
+                prev_sec_key is None
+                or sec_k != prev_sec_key
+                or (orig_k == 1 and prev_orig_num is not None and prev_orig_num > 1)
+            ):
+                sec_occ_idx += 1
+            prev_sec_key = sec_k
+            if orig_k is not None:
+                prev_orig_num = orig_k
+                section_occ_keys[q.question_number] = (sec_occ_idx, sec_k, orig_k)
+
+        orig_counts = Counter(section_occ_keys.values())
         stem_counts = Counter(
             (
                 q.text_en.strip().lower(),
@@ -144,10 +159,8 @@ class ZeroToleranceQualityGate:
         for res in per_q_results:
             q = q_by_num[res.question_number]
             has_dup_cbt = num_counts[res.question_number] > 1
-            has_dup_orig = (
-                q.original_question_number is not None
-                and orig_counts[q.original_question_number] > 1
-            )
+            occ_key = section_occ_keys.get(res.question_number)
+            has_dup_orig = occ_key is not None and orig_counts[occ_key] > 1
             is_vis_q = bool(q.is_visual or q.image_url or q.diagram_assets)
             nonvis_sig = (
                 q.text_en.strip().lower(),

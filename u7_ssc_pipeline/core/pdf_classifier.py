@@ -35,6 +35,12 @@ EXAM_QUESTION_MARKER_RE = re.compile(
     r"(?:\bQ\.?\s*\d{1,4}\b|\bQuestion\s+(?:No|ID)\b|\bSection\s*:|\bAns\b\s*1\.|\(\s*[A-D1-4]\s*\))",
     re.IGNORECASE,
 )
+ANSWER_KEY_HEADER_RE = re.compile(
+    r"(?:\banswer\s+key\b.*\bquestion\s*no\b|\bquestion\s*no\b\s+\boption\b|\bquestion\s*no\b.*\boption\b.*\bright\s*answer\b|"
+    r"\bquestion\s*id\b\s+\bright\s*option\b)",
+    re.IGNORECASE | re.DOTALL,
+)
+CORRUPTED_CMAP_LATIN_EXT_RE = re.compile(r"[\u0100-\u02AF]")
 
 
 class PDFClassifier:
@@ -108,9 +114,23 @@ class PDFClassifier:
         has_devanagari = bool(DEVANAGARI_REGEX.search(sample_text))
         has_notice_keywords = bool(NOTICE_KEYWORDS_RE.search(sample_text))
         has_question_markers = bool(EXAM_QUESTION_MARKER_RE.search(sample_text))
+        has_answer_key_header = bool(ANSWER_KEY_HEADER_RE.search(sample_text)) and not (
+            re.search(r"\(\s*[A-D]\s*\)", sample_text)
+            or re.search(r"(?:^|\s)Ans\s+[1-4]\.", sample_text)
+            or re.search(r"(?:^|\s)1\.\s+\S+.*(?:^|\s)2\.\s+\S+", sample_text)
+        )
+        corrupted_cmap_hits = len(CORRUPTED_CMAP_LATIN_EXT_RE.findall(sample_text))
+        has_corrupted_cmap = bool(
+            corrupted_cmap_hits >= 8
+            or (has_devanagari and corrupted_cmap_hits >= 3)
+        )
 
-        # Check for official SSC notice / circular / non-examination pages
-        if char_count >= 40 and has_notice_keywords and not has_question_markers:
+        # Check for official SSC notice / standalone answer-key table / non-examination pages
+        if char_count >= 40 and has_answer_key_header:
+            category = PDFCategory.ANSWER_KEY_ONLY
+            recommended_method = "skip_standalone_answer_key"
+            notes.append("Standalone Answer Key table PDF detected (no question stems).")
+        elif char_count >= 40 and has_notice_keywords and not has_question_markers:
             category = PDFCategory.NOTICE_OR_NON_EXAM
             recommended_method = "skip_non_exam_notice"
             notes.append("Administrative notice or non-examination circular detected.")
@@ -123,16 +143,23 @@ class PDFClassifier:
             recommended_method = "ai_first_gemini_vision_plus_ocr"
             notes.append("Image-only page; routing to Gemini Vision + Local OCR.")
         elif char_count >= 25 and (
-            (image_count >= 2 and coverage_ratio >= 0.20)
+            has_corrupted_cmap
+            or (image_count >= 2 and coverage_ratio >= 0.20)
             or has_katex
             or vector_drawing_count >= 150
         ):
             category = PDFCategory.HYBRID
-            recommended_method = (
-                "ai_first_hybrid_math_vision"
-                if has_katex
-                else "ai_first_hybrid_consensus"
-            )
+            if has_corrupted_cmap:
+                recommended_method = "ai_first_corrupted_cmap_ocr_or_vision"
+                notes.append(
+                    f"Corrupted subset font ToUnicode CMap detected ({corrupted_cmap_hits} bogus Latin-Ext glyphs); routing to OCR/Gemini Vision."
+                )
+            else:
+                recommended_method = (
+                    "ai_first_hybrid_math_vision"
+                    if has_katex
+                    else "ai_first_hybrid_consensus"
+                )
             if has_katex:
                 notes.append("Detached KaTeX/math fonts detected; routing to Native + Crop + Gemini Vision.")
             if vector_drawing_count >= 150:
@@ -159,6 +186,7 @@ class PDFClassifier:
             image_coverage_ratio=round(coverage_ratio, 4),
             has_katex_or_math_fonts=has_katex,
             has_devanagari_unicode=has_devanagari,
+            has_corrupted_cmap=has_corrupted_cmap,
             detected_fonts=sorted(set(detected_fonts)),
             recommended_method=recommended_method,
             notes=notes,
@@ -176,9 +204,16 @@ class PDFClassifier:
             return PDFCategory.CORRUPTED_OR_INCOMPLETE
         if categories == {PDFCategory.NOTICE_OR_NON_EXAM}:
             return PDFCategory.NOTICE_OR_NON_EXAM
+        if categories == {PDFCategory.ANSWER_KEY_ONLY} or (
+            PDFCategory.ANSWER_KEY_ONLY in categories
+            and page_classifications[0].category == PDFCategory.ANSWER_KEY_ONLY
+            and categories.issubset({PDFCategory.ANSWER_KEY_ONLY, PDFCategory.TEXT_BASED})
+        ):
+            return PDFCategory.ANSWER_KEY_ONLY
 
         exam_categories = categories - {
             PDFCategory.NOTICE_OR_NON_EXAM,
+            PDFCategory.ANSWER_KEY_ONLY,
             PDFCategory.UNKNOWN,
         }
         if exam_categories == {PDFCategory.TEXT_BASED}:

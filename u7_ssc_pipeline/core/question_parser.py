@@ -125,6 +125,7 @@ class QuestionParser:
                             is_strikethrough=sp.is_strikethrough,
                             is_superscript=sp.is_superscript,
                             is_subscript=sp.is_subscript,
+                            color_rgb=sp.color_rgb,
                         )
                         result.append(new_sp)
                     continue

@@ -310,8 +310,9 @@ class OptionParser:
         prefer_parenthesized: bool = False,
     ) -> Tuple[List[re.Match[str]], List[str]]:
         """
-        Filter inline option marker matches, suppressing numeric noise `(केवल 2)` and
-        bare dot-letters (`E.`, `F.`, `G.`) inside parenthesized `(A)-(D)` blood-relation lines.
+        Filter inline option marker matches, suppressing numeric noise `(केवल 2)`,
+        algebraic expression parens `(x - 2) (x - 3) (x - 5)`, and bare dot-letters
+        (`E.`, `F.`, `G.`) inside parenthesized `(A)-(D)` blood-relation lines.
         """
         has_paren = prefer_parenthesized or any(bool(m.group(1)) for m in raw_matches)
         matches: List[re.Match[str]] = []
@@ -319,6 +320,12 @@ class OptionParser:
         for m in raw_matches:
             if has_paren and not m.group(1):
                 continue
+            tok_text = m.group(0).strip()
+            # Never treat closing math paren digits like '2)' in '(x - 2)' as option marker `2)`
+            if not m.group(1) and tok_text.endswith(")"):
+                prefix = m.string[: m.start()]
+                if prefix.count("(") > prefix.count(")"):
+                    continue
             raw_marker = (m.group(1) or m.group(2) or "").upper()
             if not allow_numeric_markers and raw_marker.isdigit():
                 continue
@@ -327,6 +334,21 @@ class OptionParser:
                 continue
             matches.append(m)
             markers.append(opt_id)
+
+        # Require consistent delimiter style among inline candidates on a single line:
+        # e.g. never mix dot-markers (`1.`, `a.`) with bare right-parens (`2)`, `3)`).
+        if len(matches) >= 2 and not has_paren:
+            styles = [
+                ("dot" if m.group(0).strip().endswith(".") else "rparen")
+                for m in matches
+            ]
+            if len(set(styles)) > 1:
+                dot_pairs = [(m, oid) for m, oid, st in zip(matches, markers, styles) if st == "dot"]
+                rp_pairs = [(m, oid) for m, oid, st in zip(matches, markers, styles) if st == "rparen"]
+                chosen = dot_pairs if len(dot_pairs) >= len(rp_pairs) else rp_pairs
+                matches = [p[0] for p in chosen]
+                markers = [p[1] for p in chosen]
+
         return matches, markers
 
     def _precompute_row_band_column_bounds(
@@ -466,9 +488,26 @@ class OptionParser:
         correct_ans_y1: Optional[float] = stitched_y1
         cleaned_input_lines: List[ReconstructedLine] = []
         bare_ans_strip_re = re.compile(r"\bCorrect\s*Ans(?:wer)?\s*[:\-]?\s*$", re.IGNORECASE)
+        tcs_ans_marker_re = re.compile(r"^\s*Ans\s*$", re.IGNORECASE)
+        tcs_ans_inline_re = re.compile(r"^\s*Ans\s+(?=(?:\(\s*[A-Fa-f1-6]\s*\)|[A-Fa-f1-6][\.\)]|[✓✔]))", re.IGNORECASE)
+        has_tcs_ans_delimiter = any(
+            tcs_ans_marker_re.match(ln.text.strip()) or tcs_ans_inline_re.match(ln.text.strip())
+            for ln in ordered_lines
+        )
 
         for line in ordered_lines:
             raw_txt = line.text
+            if tcs_ans_marker_re.match(raw_txt.strip()):
+                # Preserve TCS delimiter marker temporarily so stem vs options boundary is known
+                cleaned_input_lines.append(
+                    ReconstructedLine(
+                        page_number=line.page_number,
+                        text="__TCS_ANS_DELIMITER__",
+                        bbox=line.bbox,
+                        spans=[],
+                    )
+                )
+                continue
             had_ans_on_line = False
             for m_ans in CORRECT_ANS_RE.finditer(raw_txt):
                 had_ans_on_line = True
@@ -487,6 +526,16 @@ class OptionParser:
 
             stripped_txt = CORRECT_ANS_RE.sub(" ", raw_txt).strip()
             stripped_txt = bare_ans_strip_re.sub(" ", stripped_txt).strip()
+            if tcs_ans_inline_re.match(stripped_txt):
+                cleaned_input_lines.append(
+                    ReconstructedLine(
+                        page_number=line.page_number,
+                        text="__TCS_ANS_DELIMITER__",
+                        bbox=line.bbox,
+                        spans=[],
+                    )
+                )
+                stripped_txt = tcs_ans_inline_re.sub("", stripped_txt).strip()
             # Filter out spans that belong solely to "Correct Ans: X"
             filtered_spans = [
                 sp
@@ -505,29 +554,57 @@ class OptionParser:
                 )
 
         # Detect whether this question block uses lettered options (A..F) and/or parenthesized style `(A)-(D)`.
+        # Notice: in Official TCS papers with `Ans` delimiter, only inspect lines AFTER `__TCS_ANS_DELIMITER__`
+        # so numbered stem statements (`1. Warriors ... 6. Wardenship`) before `Ans` are never mistaken for options!
+        ans_delim_positions = [
+            i for i, ln in enumerate(cleaned_input_lines) if ln.text == "__TCS_ANS_DELIMITER__"
+        ]
+        first_ans_delim_idx = ans_delim_positions[0] if ans_delim_positions else -1
+        option_scan_lines = (
+            cleaned_input_lines[first_ans_delim_idx + 1 :]
+            if first_ans_delim_idx >= 0
+            else cleaned_input_lines
+        )
+
         lettered_hits = set()
+        dot_letter_hits = set()
         paren_letter_hits = set()
-        for ln in cleaned_input_lines:
+        for ln in option_scan_lines:
             t = ln.text.strip()
+            m_s = SINGLE_OPTION_LINE_RE.match(t)
+            if m_s:
+                tok = (m_s.group("m1") or m_s.group("m2") or "").upper()
+                if tok in ("1", "2", "3", "4", "5", "6") and not m_s.group("m1"):
+                    # Do NOT scan `(C), (B), (A)` inside the body of an explicit `1. ...` option,
+                    # without suppressing genuine `(A)-(D)` options elsewhere in the block!
+                    continue
+                if tok in ("A", "B", "C", "D", "E", "F"):
+                    lettered_hits.add(tok)
+                    if m_s.group("m1"):
+                        paren_letter_hits.add(tok)
+                    else:
+                        dot_letter_hits.add(tok)
+                        if any(t.lower().startswith(f"{ch}.") for ch in "abcdef"):
+                            # Explicit `a. ...` line: do not inspect inline `(a)`/`(b)` tokens in its body!
+                            continue
             for m_in in INLINE_MULTI_OPTIONS_RE.finditer(t):
                 tok = (m_in.group(1) or m_in.group(2) or "").upper()
                 if tok in ("A", "B", "C", "D", "E", "F"):
                     lettered_hits.add(tok)
                     if m_in.group(1):
                         paren_letter_hits.add(tok)
-            m_s = SINGLE_OPTION_LINE_RE.match(t)
-            if m_s:
-                tok = (m_s.group("m1") or m_s.group("m2") or "").upper()
-                if tok in ("A", "B", "C", "D", "E", "F"):
-                    lettered_hits.add(tok)
-                    if m_s.group("m1"):
-                        paren_letter_hits.add(tok)
         has_lettered_options = len(lettered_hits) >= 2
-        has_parenthesized_options = len(paren_letter_hits) >= 2
+        # Never let `(a)-(c)` inside a match-the-following stem override explicit `a. .. d.` lines
+        has_dot_letter_options = len(dot_letter_hits) >= 4 and "D" in dot_letter_hits
+        has_parenthesized_options = (
+            len(paren_letter_hits) >= 2
+            and not has_dot_letter_options
+            and len(dot_letter_hits) < 3
+        )
 
         # Fix 2.2: Pre-compute unified 10pt row-band column intervals across all option markers
         row_bands = self._precompute_row_band_column_bounds(
-            cleaned_input_lines,
+            option_scan_lines,
             allow_numeric_markers=not has_lettered_options,
             prefer_parenthesized=has_parenthesized_options,
         )
@@ -549,9 +626,16 @@ class OptionParser:
         active_inline_row_y0: Optional[float] = None
         active_inline_row_y1: Optional[float] = None
 
+        passed_tcs_ans_delimiter = not has_tcs_ans_delimiter
         for line in cleaned_input_lines:
             txt = line.text.strip()
             if not txt:
+                continue
+            if txt == "__TCS_ANS_DELIMITER__":
+                passed_tcs_ans_delimiter = True
+                continue
+            if has_tcs_ans_delimiter and not passed_tcs_ans_delimiter:
+                stem_lines.append(line)
                 continue
 
             band_override = _lookup_band_intervals(line.page_number, line.bbox.y0)
@@ -632,7 +716,11 @@ class OptionParser:
                 continue
 
             m = SINGLE_OPTION_LINE_RE.match(txt)
-            if m and not (has_parenthesized_options and not m.group("m1")):
+            if (
+                m
+                and not (has_parenthesized_options and not m.group("m1"))
+                and not (has_dot_letter_options and bool(m.group("m1")))
+            ):
                 marker_raw = (m.group("m1") or m.group("m2") or "").upper()
                 if has_lettered_options and marker_raw.isdigit():
                     marker_raw = ""
@@ -645,11 +733,23 @@ class OptionParser:
                 ):
                     current_opt_id = mapped_id
                     body_text = m.group("body").strip()
-                    has_tick = bool(m.group("tick")) or ("✓" in body_text) or ("✔" in body_text)
+                    has_green_span = any(
+                        sp.color_rgb is not None
+                        and (sp.color_rgb[1] - max(sp.color_rgb[0], sp.color_rgb[2])) >= 40
+                        for sp in line.spans
+                        if sp.text.strip()
+                    )
+                    has_tick = (
+                        bool(m.group("tick"))
+                        or ("✓" in body_text)
+                        or ("✔" in body_text)
+                        or has_green_span
+                    )
                     body_text = body_text.replace("✓", "").replace("✔", "").strip()
 
                     if has_tick and mapped_id not in ticked_options:
                         ticked_options.append(mapped_id)
+                        correct_ans_page = line.page_number
 
                     if band_override:
                         for b_oid, b_left, b_right in band_override:
@@ -1018,29 +1118,35 @@ class OptionParser:
         if not spans:
             return []
         ordered = sorted(spans, key=lambda s: s.bbox.x0)
+        num_alias = {"A": "1", "B": "2", "C": "3", "D": "4", "E": "5", "F": "6"}
+        aliases = [opt_id]
+        if opt_id.upper() in num_alias:
+            aliases.append(num_alias[opt_id.upper()])
         # Check if leading 2 or 3 spans form `(` + `opt_id` + `)` or `opt_id` + `.` / `)`
         non_empty_indices = [i for i, s in enumerate(ordered) if s.text.strip()]
         if len(non_empty_indices) >= 3:
             i0, i1, i2 = non_empty_indices[0], non_empty_indices[1], non_empty_indices[2]
             t0, t1, t2 = ordered[i0].text.strip(), ordered[i1].text.strip(), ordered[i2].text.strip()
-            if t0 == "(" and t1.upper() == opt_id.upper() and t2 == ")":
+            if t0 == "(" and t1.upper() in [a.upper() for a in aliases] and t2 == ")":
                 return [s for idx, s in enumerate(ordered) if idx > i2]
         if len(non_empty_indices) >= 2:
             i0, i1 = non_empty_indices[0], non_empty_indices[1]
             t0, t1 = ordered[i0].text.strip(), ordered[i1].text.strip()
+            upper_aliases = [a.upper() for a in aliases]
             if (
-                (t0 == "(" and re.match(rf"^{re.escape(opt_id)}\s*\)$", t1, re.IGNORECASE))
-                or (re.match(rf"^\(\s*{re.escape(opt_id)}$", t0, re.IGNORECASE) and t1 == ")")
-                or (t0.upper() == opt_id.upper() and t1 in (".", ")"))
+                (t0 == "(" and any(re.match(rf"^{re.escape(a)}\s*\)$", t1, re.IGNORECASE) for a in aliases))
+                or (any(re.match(rf"^\(\s*{re.escape(a)}$", t0, re.IGNORECASE) for a in aliases) and t1 == ")")
+                or (t0.upper() in upper_aliases and t1 in (".", ")"))
             ):
                 return [s for idx, s in enumerate(ordered) if idx > i1]
 
+        alias_alt = "|".join(re.escape(a) for a in aliases)
         result: List[RichTextSpan] = []
         stripped_first = False
         for sp in ordered:
             if not stripped_first and sp.text.strip():
                 cleaned_sp_t = re.sub(
-                    rf"^\s*(?:\(\s*{re.escape(opt_id)}\s*\)|{re.escape(opt_id)}[\.\)])\s*",
+                    rf"^\s*(?:\(\s*(?:{alias_alt})\s*\)|(?:{alias_alt})[\.\)])\s*",
                     "",
                     sp.text,
                     flags=re.IGNORECASE,
@@ -1060,6 +1166,7 @@ class OptionParser:
                                 is_strikethrough=sp.is_strikethrough,
                                 is_superscript=sp.is_superscript,
                                 is_subscript=sp.is_subscript,
+                                color_rgb=sp.color_rgb,
                             )
                         )
                     continue

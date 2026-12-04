@@ -25,7 +25,7 @@ from models.extracted_question import BoundingBox, LanguageMode
 SECTION_HEADER_PATTERNS = [
     (
         re.compile(
-            r"(general\s+intelligence\s*(?:and|&)\s*reasoning|सामान्य\s+बुद्धिमत्ता)",
+            r"(?:(?:module\s+[ivx]+\s+)?(?:general\s+intelligence\s*(?:and|&)\s*reasoning|reasoning\s*(?:and|&)\s*general\s+intelligence)|सामान्य\s+बुद्धिमत्ता)",
             re.IGNORECASE,
         ),
         "SEC_1_REASONING",
@@ -34,7 +34,7 @@ SECTION_HEADER_PATTERNS = [
     ),
     (
         re.compile(
-            r"(general\s+awareness|सामान्य\s+जागरूकता)",
+            r"(?:(?:module\s+[ivx]+\s+)?general\s+awareness|सामान्य\s+जागरूकता)",
             re.IGNORECASE,
         ),
         "SEC_2_GA",
@@ -43,7 +43,7 @@ SECTION_HEADER_PATTERNS = [
     ),
     (
         re.compile(
-            r"(quantitative\s+aptitude|मात्रात्मक\s+अभिरुचि)",
+            r"(?:(?:module\s+[ivx]+\s+)?mathematical\s+abilit(?:ies|y)|quantitative\s+aptitude|quantitative\s+abilit(?:ies|y)|मात्रात्मक\s+अभिरुचि)",
             re.IGNORECASE,
         ),
         "SEC_3_QUANT",
@@ -52,12 +52,48 @@ SECTION_HEADER_PATTERNS = [
     ),
     (
         re.compile(
-            r"(english\s+comprehension|english\s+language\s*(?:and|&)\s*comprehension)",
+            r"(?:(?:module\s+[ivx]+\s+)?english\s+comprehension|(?:module\s+[ivx]+\s+)?english\s+language\s*(?:and|&)\s*comprehension)",
             re.IGNORECASE,
         ),
         "SEC_4_ENGLISH",
         "English Comprehension",
         LanguageMode.ENGLISH_ONLY,
+    ),
+    (
+        re.compile(
+            r"(?:(?:module\s+[ivx]+\s+)?computer\s+knowledge(?:\s+module)?|कंप्यूटर\s+ज्ञान)",
+            re.IGNORECASE,
+        ),
+        "SEC_5_COMPUTER",
+        "Computer Knowledge Module",
+        LanguageMode.BILINGUAL_EN_HI,
+    ),
+    (
+        re.compile(r"^(?:section\s*:\s*)?statistics\.?$", re.IGNORECASE),
+        "SEC_6_STATISTICS",
+        "Statistics",
+        LanguageMode.BILINGUAL_EN_HI,
+    ),
+    (
+        re.compile(
+            r"(?:part\s*a\s+finance\s*(?:and|&)\s*accounts?|part\s*b\s+economics\s*(?:and|&)\s*governance|general\s+studies\s*\(?\s*finance)",
+            re.IGNORECASE,
+        ),
+        "SEC_7_FINANCE_ECON",
+        "Finance and Economics",
+        LanguageMode.BILINGUAL_EN_HI,
+    ),
+    (
+        re.compile(r"^\s*section\s+i\s*$", re.IGNORECASE),
+        "SEC_3_QUANT",
+        "Section I (Math & Reasoning)",
+        LanguageMode.BILINGUAL_EN_HI,
+    ),
+    (
+        re.compile(r"^\s*section\s+ii\s*$", re.IGNORECASE),
+        "SEC_4_MIXED",
+        "Section II (English & GA)",
+        LanguageMode.BILINGUAL_EN_HI,
     ),
 ]
 
@@ -78,7 +114,23 @@ PAGE_CHROME_PATTERNS = [
     re.compile(r"Your\s+Personal\s+Exams?\s+Guide", re.IGNORECASE),
     re.compile(r"^\s*www\.prepp\.in\s*$", re.IGNORECASE),
     re.compile(r"^\s*prepp(?:\.in)?\s*$", re.IGNORECASE),
+    re.compile(r"^\s*https?://(?:www\.)?sscstudy\.com/?\s*$", re.IGNORECASE),
+    re.compile(r"^\s*www\.examstocks\.com\s*$", re.IGNORECASE),
+    re.compile(r"^\s*Question\s+ID\s*:\s*\d+\s*$", re.IGNORECASE),
+    re.compile(r"^\s*Option\s+\d+\s+ID\s*:\s*\d+\s*$", re.IGNORECASE),
+    re.compile(r"^\s*Status\s*:\s*.+$", re.IGNORECASE),
+    re.compile(r"^\s*Chosen\s+Option\s*:\s*.+$", re.IGNORECASE),
+    re.compile(r"^\s*Combined\s+Graduate\s+Level\s+Examination\b.*$", re.IGNORECASE),
+    re.compile(r"^\s*Exam\s+(?:Date|Time)\s*:?\s*.*$", re.IGNORECASE),
+    re.compile(r"^\s*Subject\s*:?\s*CGLE\b.*$", re.IGNORECASE),
+    re.compile(r"^\s*\(\s*[+\-]\d+(?:\.\d+)?\s*,\s*[+\-]\d+(?:\.\d+)?\s*\)\s*$"),
+    re.compile(r"^\s*(?:Total\s+Marks|Total\s+Time)\s*:", re.IGNORECASE),
 ]
+
+TESTBOOK_ANSWER_LINE_RE = re.compile(
+    r"^\s*(\d{1,4})\.\s*Answer\s*:\s*([A-Fa-f1-6])\s*$",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -164,6 +216,95 @@ class LayoutAnalyzer:
                 ) or len(cleaned) < 60:
                     return sec_id, sec_name, lang_mode
         return None
+
+    @staticmethod
+    def split_testbook_questions_and_answers(
+        lines: List[ReconstructedLine],
+    ) -> Tuple[
+        List[ReconstructedLine],
+        dict[int, Tuple[List[str], str]],
+        dict[int, str],
+    ]:
+        """
+        If `lines` belong to a Testbook/Mock PDF with an `Instructions` cover table
+        and/or `Answers` + `<N>. Answer: <a-d>` + `Explanation:` appendix section:
+        - trim the cover/instructions prologue (`1.) A total of ...` etc.) before the real exam start
+        - extract the answer key table and explanations separately
+        - exclude appendix pages from question-block segmentation so explanation bullets never
+          inflate question counts.
+        """
+        idx_map = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E", "6": "F"}
+
+        # 1. Trim Testbook cover / instructions prologue if present in first ~4 pages
+        work_lines = lines
+        early_text = "\n".join(ln.text for ln in lines[:120]).lower()
+        if "instructions" in early_text and ("sl no." in early_text or "total marks" in early_text or "is allotted for" in early_text):
+            q_begin_idx: Optional[int] = None
+            seen_instructions = False
+            for idx, ln in enumerate(lines[:200]):
+                t = ln.text.strip()
+                if t.lower() == "instructions":
+                    seen_instructions = True
+                if seen_instructions and (
+                    t.lower() in ("test", "general intelligence and reasoning", "section i", "statistics", "statistics.")
+                    or re.match(r"^1\.\s+[A-Za-z\u0900-\u097F]", t)
+                ) and "allotted for" not in t.lower() and "server will set" not in t.lower() and "there will, however" not in t.lower():
+                    q_begin_idx = idx
+                    break
+            if q_begin_idx is not None and q_begin_idx > 0:
+                work_lines = list(lines[q_begin_idx:])
+
+        # 2. Split at 'Answers' / '<N>. Answer: <a-d>'
+        ans_start_idx: Optional[int] = None
+        for idx, ln in enumerate(work_lines):
+            t = ln.text.strip()
+            if TESTBOOK_ANSWER_LINE_RE.match(t):
+                if idx > 0 and work_lines[idx - 1].text.strip().lower() in ("answers", "answer key"):
+                    ans_start_idx = idx - 1
+                else:
+                    ans_start_idx = idx
+                break
+
+        if ans_start_idx is None:
+            return work_lines, {}, {}
+
+        question_lines = list(work_lines[:ans_start_idx])
+        ans_lines = work_lines[ans_start_idx:]
+
+        answer_table: dict[int, Tuple[List[str], str]] = {}
+        explanations: dict[int, str] = {}
+        curr_q: Optional[int] = None
+        curr_expl_parts: List[str] = []
+
+        for ln in ans_lines:
+            t = ln.text.strip()
+            if not t:
+                continue
+            m_ans = TESTBOOK_ANSWER_LINE_RE.match(t)
+            if m_ans:
+                if curr_q is not None and curr_expl_parts:
+                    explanations[curr_q] = "\n".join(curr_expl_parts).strip()
+                curr_q = int(m_ans.group(1))
+                raw_opt = m_ans.group(2).upper()
+                mapped_opt = idx_map.get(raw_opt, raw_opt)
+                answer_table[curr_q] = (
+                    [mapped_opt],
+                    f"Page {ln.page_number} Official PDF Answers Section (Q.{curr_q}: {mapped_opt})",
+                )
+                curr_expl_parts = []
+                continue
+            if curr_q is not None:
+                if t.lower().startswith("explanation:"):
+                    rem = t[len("explanation:"):].strip()
+                    if rem:
+                        curr_expl_parts.append(rem)
+                elif not t.startswith("http"):
+                    curr_expl_parts.append(t)
+
+        if curr_q is not None and curr_expl_parts:
+            explanations[curr_q] = "\n".join(curr_expl_parts).strip()
+
+        return question_lines, answer_table, explanations
 
     def _is_genuine_question_start(
         self,
@@ -483,15 +624,19 @@ class LayoutAnalyzer:
         filtered_lines = [ln for ln in lines if not self.is_page_chrome_line(ln)]
 
         # Pre-scan to detect whether this paper uses high-range question numbering (e.g. 201..300 or 2101..2200)
+        # Never confuse 150- or 200-question Tier-2 Mains papers (Q.1..Q.150 / Q.1..Q.200) with Prepp Q201..Q300!
         candidate_high_nums = []
+        candidate_low_1_to_10 = set()
         for ln in filtered_lines:
             if ln.bbox.x0 <= self.left_margin_max_x0:
                 m = QUESTION_START_RE.match(ln.text.strip())
                 if m:
                     num_val = int(m.group(1) or m.group(2) or m.group(3))
-                    if num_val > 100:
+                    if num_val >= 201:
                         candidate_high_nums.append(num_val)
-        uses_high_range_numbering = len(candidate_high_nums) >= 3
+                    elif 1 <= num_val <= 10:
+                        candidate_low_1_to_10.add(num_val)
+        uses_high_range_numbering = len(candidate_high_nums) >= 3 and len(candidate_low_1_to_10) < 5
 
         blocks: List[PageRegionBlock] = []
         active_sec = initial_section

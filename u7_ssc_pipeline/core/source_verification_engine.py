@@ -122,20 +122,48 @@ class SourceVerificationEngine:
         en_corruption_issues = self.math_extractor.detect_math_or_variable_corruption(
             question.text_en
         )
+        # Detect subset-font corrupted ToUnicode CMap artifacts (e.g. 'सूũ', 'िनɻिलİखत', 'बŠलक', 'ʩİƅ')
+        if len(re.findall(r"[\u0100-\u02AF]", f"{question.text_en or ''} {question.text_hi or ''}")) >= 3:
+            en_corruption_issues.append(
+                "Corrupted subset font ToUnicode CMap glyphs (\\u0100-\\u02AF mojibake) detected; requires OCR/Vision."
+            )
+        has_question_image = bool(
+            question.image_url
+            or any(
+                d.target_role == "question" and d.file_path
+                for d in question.diagram_assets
+            )
+        )
+        is_image_only_stem = (
+            not (question.text_en and question.text_en.strip())
+            and not (question.raw_text_en and question.raw_text_en.strip())
+            and has_question_image
+        )
         q_matches = (
-            bool(question.text_en and question.text_en.strip())
-            and bool(question.raw_text_en and question.raw_text_en.strip())
-            and q_sim >= 0.80
-            and numbers_preserved
-            and not en_corruption_issues
+            is_image_only_stem
+            or (
+                bool(question.text_en and question.text_en.strip())
+                and bool(question.raw_text_en and question.raw_text_en.strip())
+                and q_sim >= 0.80
+                and numbers_preserved
+                and not en_corruption_issues
+            )
         )
         comparisons.append(
             FieldComparison(
                 field_name="question_text_en",
-                original_value=question.raw_text_en,
-                extracted_value=question.text_en,
+                original_value=(
+                    question.raw_text_en
+                    if not is_image_only_stem
+                    else f"imageUrl:{question.image_url}"
+                ),
+                extracted_value=(
+                    question.text_en
+                    if not is_image_only_stem
+                    else f"imageUrl:{question.image_url}"
+                ),
                 matches=q_matches,
-                similarity_score=q_sim,
+                similarity_score=1.0 if is_image_only_stem else q_sim,
                 discrepancy_reason=(
                     None
                     if q_matches
@@ -151,6 +179,10 @@ class SourceVerificationEngine:
                 ),
             )
         )
+        if is_image_only_stem and not question.is_visual_verified:
+            review_warnings.append(
+                f"Q{question.question_number}: Question stem is an embedded image without transcribed text (requires visual/OCR review)."
+            )
         if not q_matches:
             if en_corruption_issues:
                 blocking_errors.append(
@@ -162,7 +194,9 @@ class SourceVerificationEngine:
                 )
 
         # Independent Hindi stem verification (`Condition #4`)
-        if question.language_mode != LanguageMode.ENGLISH_ONLY:
+        # Note: HINDI_ONLY papers store primary Hindi text in `text_en` (for FullTest.js required `text`)
+        # with `text_hi = None` (preventing identical duplication).
+        if question.language_mode not in (LanguageMode.ENGLISH_ONLY, LanguageMode.HINDI_ONLY):
             hi_raw_val = question.raw_text_hi or question.text_hi or ""
             hi_ext_val = question.text_hi or ""
             hi_sim = (
@@ -274,6 +308,17 @@ class SourceVerificationEngine:
                 blocking_errors.append(
                     "Section 4 (English Comprehension) violated strict textHi=null rule."
                 )
+        elif question.language_mode == LanguageMode.HINDI_ONLY:
+            comparisons.append(
+                FieldComparison(
+                    field_name="hindi_only_primary_text_rule",
+                    original_value="HINDI_ONLY (primary Hindi in text)",
+                    extracted_value=f"len(text)={len(question.text_en or '')}",
+                    matches=bool(question.text_en and question.text_en.strip()) or bool(question.image_url),
+                    similarity_score=1.0,
+                    discrepancy_reason=None,
+                )
+            )
         else:
             has_hi = bool(question.text_hi and question.text_hi.strip())
             # Ensure Hindi field is not silently copied English prose

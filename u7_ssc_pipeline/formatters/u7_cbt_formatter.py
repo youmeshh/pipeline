@@ -37,6 +37,10 @@ SECTION_HINDI_NAMES: Dict[str, Optional[str]] = {
     "SEC_2_GA": "सामान्य जागरूकता",
     "SEC_3_QUANT": "मात्रात्मक अभिरुचि",
     "SEC_4_ENGLISH": None,
+    "SEC_5_COMPUTER": "कंप्यूटर ज्ञान मॉड्यूल",
+    "SEC_6_STATISTICS": "सांख्यिकी",
+    "SEC_7_FINANCE_ECON": "वित्त और अर्थशास्त्र",
+    "SEC_4_MIXED": "अंग्रेजी और सामान्य जागरूकता",
 }
 
 
@@ -52,7 +56,7 @@ class U7CBTFormatter:
 
     @staticmethod
     def resolve_section_name_hi(section_id: str, section_name: str, is_en_only: bool) -> Optional[str]:
-        if is_en_only or section_id == "SEC_4_ENGLISH" or "english" in section_name.lower():
+        if is_en_only or section_id == "SEC_4_ENGLISH" or section_name.strip().lower().startswith("english"):
             return None
         if section_id in SECTION_HINDI_NAMES:
             return SECTION_HINDI_NAMES[section_id]
@@ -61,8 +65,14 @@ class U7CBTFormatter:
             return SECTION_HINDI_NAMES["SEC_1_REASONING"]
         if "awareness" in low:
             return SECTION_HINDI_NAMES["SEC_2_GA"]
-        if "quant" in low or "aptitude" in low:
+        if "quant" in low or "aptitude" in low or "mathematical" in low:
             return SECTION_HINDI_NAMES["SEC_3_QUANT"]
+        if "computer" in low:
+            return SECTION_HINDI_NAMES["SEC_5_COMPUTER"]
+        if "statistic" in low:
+            return SECTION_HINDI_NAMES["SEC_6_STATISTICS"]
+        if "finance" in low or "econom" in low:
+            return SECTION_HINDI_NAMES["SEC_7_FINANCE_ECON"]
         return None
 
     def derive_sections_metadata(
