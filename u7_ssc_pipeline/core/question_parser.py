@@ -8,7 +8,7 @@ and language governance for each segmented question block.
 from __future__ import annotations
 
 import re
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from config import PipelineConfig
 from core.layout_analyzer import QUESTION_START_RE, PageRegionBlock
@@ -19,6 +19,7 @@ from core.rich_text_detector import RichTextDetector
 from core.sanitizer_formatter import SanitizerFormatter
 from core.text_extractor import ReconstructedLine, TextExtractor
 from models.extracted_question import (
+    BoundingBox,
     ExtractedPassage,
     ExtractedQuestion,
     ExtractionMethod,
@@ -58,6 +59,8 @@ class QuestionParser:
         source_filename: str,
         source_sha256: str,
         extraction_method: ExtractionMethod = ExtractionMethod.PYMUPDF_SPANS,
+        page_fraction_bars: Optional[Dict[int, List[BoundingBox]]] = None,
+        page_radical_boxes: Optional[Dict[int, List[BoundingBox]]] = None,
     ) -> List[ExtractedQuestion]:
         """
         Convert a list of segmented page blocks into `ExtractedQuestion` objects,
@@ -86,6 +89,8 @@ class QuestionParser:
                 source_sha256=source_sha256,
                 extraction_method=extraction_method,
                 active_passage=active_passage,
+                page_fraction_bars=page_fraction_bars,
+                page_radical_boxes=page_radical_boxes,
             )
             questions.append(q_obj)
 
@@ -134,6 +139,8 @@ class QuestionParser:
         source_sha256: str,
         extraction_method: ExtractionMethod = ExtractionMethod.PYMUPDF_SPANS,
         active_passage: Optional[ExtractedPassage] = None,
+        page_fraction_bars: Optional[Dict[int, List[BoundingBox]]] = None,
+        page_radical_boxes: Optional[Dict[int, List[BoundingBox]]] = None,
     ) -> ExtractedQuestion:
         """Parse a single `QUESTION_BLOCK` into a validated `ExtractedQuestion`."""
         force_en = block.language_mode == LanguageMode.ENGLISH_ONLY or (
@@ -160,11 +167,22 @@ class QuestionParser:
             else:
                 cleaned_lines.append(ln)
 
+        pg_bars: List[BoundingBox] = []
+        pg_rads: List[BoundingBox] = []
+        if page_fraction_bars:
+            for p_id in {ln.page_number for ln in cleaned_lines} | {block.page_number}:
+                pg_bars.extend(page_fraction_bars.get(p_id, []))
+        if page_radical_boxes:
+            for p_id in {ln.page_number for ln in cleaned_lines} | {block.page_number}:
+                pg_rads.extend(page_radical_boxes.get(p_id, []))
+
         stem_lines, options, answer_evidence = (
             self.option_parser.split_question_and_options(
                 cleaned_lines,
                 question_number=question_number,
                 force_english_only=force_en,
+                page_fraction_bars=pg_bars,
+                page_radical_boxes=pg_rads,
             )
         )
 
@@ -192,6 +210,48 @@ class QuestionParser:
 
         raw_stem_plain = "\n".join(ln.text for ln in stem_lines if ln.text).strip()
         raw_stem_formatted = "\n".join(s for s in formatted_stem_lines if s).strip() or raw_stem_plain
+
+        has_zero_width = (
+            "\u200b" in raw_stem_plain
+            or any("\u200b" in sp.text for sp in all_stem_spans)
+            or any("\u200b" in (o.raw_text_en or "") for o in options)
+        )
+
+        # Count vector radicals and fraction bars intersecting the stem (excluding option bboxes)
+        stem_rad_count = 0
+        stem_bar_count = 0
+        if stem_lines:
+            stem_y0 = min(ln.bbox.y0 for ln in stem_lines) - 10.0
+            stem_y1 = max(ln.bbox.y1 for ln in stem_lines) + 10.0
+            opt_boxes = [o.bbox for o in options if o.bbox is not None]
+            if opt_boxes:
+                first_opt_y0 = min(ob.y0 for ob in opt_boxes)
+                stem_y1 = min(stem_y1, first_opt_y0 - 2.0)
+
+            def _overlaps_any_option(box: BoundingBox) -> bool:
+                b_mid_x = (box.x0 + box.x1) / 2.0
+                b_mid_y = (box.y0 + box.y1) / 2.0
+                for ob in opt_boxes:
+                    if (
+                        ob.page_number == box.page_number
+                        and (ob.x0 - 4.0) <= b_mid_x <= (ob.x1 + 4.0)
+                        and (ob.y0 - 6.0) <= b_mid_y <= (ob.y1 + 6.0)
+                    ):
+                        return True
+                return False
+
+            for r_box in pg_rads:
+                r_mid_y = (r_box.y0 + r_box.y1) / 2.0
+                if stem_y0 <= r_mid_y <= stem_y1 and not _overlaps_any_option(r_box):
+                    stem_rad_count += 1
+            for b_box in pg_bars:
+                b_mid_y = (b_box.y0 + b_box.y1) / 2.0
+                if stem_y0 <= b_mid_y <= stem_y1 and not _overlaps_any_option(b_box):
+                    stem_bar_count += 1
+
+        has_stem_vector_math = bool(stem_rad_count > 0 or stem_bar_count > 0)
+        if has_stem_vector_math:
+            had_detached_katex = True
 
         raw_en_plain, raw_hi_plain = self.text_extractor.split_bilingual_text(
             raw_stem_plain, force_english_only=force_en
@@ -241,18 +301,35 @@ class QuestionParser:
                 else LanguageMode.BILINGUAL_EN_HI
             ),
             raw_text_en=raw_en_plain,
-            text_en=math_en.normalized_text,
+            text_en=self.math_extractor.strip_zero_width_artifacts(math_en.normalized_text),
             raw_text_hi=None if force_en else raw_hi_plain,
-            text_hi=None if force_en else (math_hi.normalized_text if math_hi else None),
+            text_hi=(
+                None
+                if force_en
+                else (
+                    self.math_extractor.strip_zero_width_artifacts(math_hi.normalized_text)
+                    if math_hi
+                    else None
+                )
+            ),
             native_extracted_text=raw_en_plain,
             raw_source_lines=list(block.lines),
             passage=bound_passage,
             options=options,
             is_visual=is_visual,
-            has_math_expressions=math_en.has_math or any(o.has_math for o in options),
+            has_math_expressions=(
+                math_en.has_math
+                or has_stem_vector_math
+                or any(o.has_math for o in options)
+            ),
             raw_math_fragments=math_en.raw_math_fragments,
             normalized_math_fragments=math_en.normalized_math_fragments,
             has_detached_katex=had_detached_katex,
+            has_unrendered_vector_math=has_stem_vector_math,
+            vector_radical_count=stem_rad_count,
+            vector_fraction_bar_count=stem_bar_count,
+            has_zero_width_math_artifact=has_zero_width,
+            is_visual_verified=False,
             rich_formatting_markers=rich_markers,
             answer_evidence=answer_evidence,
             source_filename=source_filename,

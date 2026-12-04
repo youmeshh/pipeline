@@ -45,10 +45,14 @@ class DiagramExtractor:
         drawings: List[Dict[str, Any]],
         merge_margin_pt: float = 12.0,
         min_dimension_pt: float = 24.0,
+        page_width: float = 595.9,
+        page_height: float = 842.0,
     ) -> List[Tuple[BoundingBox, bool]]:
         """
         Cluster raw vector drawing paths (`page.get_drawings()`) into bounding boxes
         representing distinct diagrams or matrix grids.
+        Clips drawing rects to `[0, page_width] x [0, page_height]` via `PDFLoader.clip_bbox_to_page`
+        and excludes standalone KaTeX Bezier `'c'` radical curves and thin `'re'` fraction bars.
         Returns a list of `(BoundingBox, is_matrix_diagram)`.
         """
         raw_boxes: List[BoundingBox] = []
@@ -56,15 +60,29 @@ class DiagramExtractor:
             rect = d.get("rect")
             if not rect or len(rect) != 4:
                 continue
-            x0, y0, x1, y1 = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
-            # Ignore full-page border frames or tiny 1pt artifacts
-            if (x1 - x0) > 520 and (y1 - y0) > 700:
-                continue
-            if (x1 - x0) < 1.5 and (y1 - y0) < 1.5:
-                continue
-            raw_boxes.append(
-                BoundingBox(page_number=page_number, x0=x0, y0=y0, x1=x1, y1=y1)
+            clipped = PDFLoader.clip_bbox_to_page(
+                rect, page_width=page_width, page_height=page_height, page_number=page_number
             )
+            if clipped is None:
+                continue
+            w = clipped.width
+            h = clipped.height
+            # Ignore full-page border frames or tiny 1pt artifacts
+            if w > 520 and h > 700:
+                continue
+            if w < 1.5 and h < 1.5:
+                continue
+
+            items = d.get("items") or []
+            ops = [itm[0] for itm in items if isinstance(itm, (list, tuple)) and len(itm) >= 1]
+            # Exclude standalone thin horizontal fraction bars ('re' or single 'l')
+            if h <= 2.5 and w < 180.0 and ("re" in ops or ops == ["l"]):
+                continue
+            # Exclude standalone KaTeX Bezier radical glyphs ('c' curves with height 5..45pt)
+            if "c" in ops and 5.0 <= h <= 45.0 and not (w >= 80.0 and h >= 50.0):
+                continue
+
+            raw_boxes.append(clipped)
 
         if not raw_boxes:
             return []

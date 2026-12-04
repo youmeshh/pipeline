@@ -24,6 +24,7 @@ from typing import List, Optional
 
 from config import PipelineConfig
 from core.answer_key_verifier import AnswerKeyVerifier
+from core.math_extractor import MathExtractor
 from models.extracted_question import ExtractedQuestion, LanguageMode
 from models.verification_result import (
     FieldComparison,
@@ -55,6 +56,7 @@ class SourceVerificationEngine:
     ) -> None:
         self.config = config or PipelineConfig()
         self.answer_verifier = answer_verifier or AnswerKeyVerifier(self.config)
+        self.math_extractor = MathExtractor()
 
     def verify_question(
         self, question: ExtractedQuestion
@@ -111,18 +113,21 @@ class SourceVerificationEngine:
             )
 
         # ---------------------------------------------------------------------
-        # 2. Original Question Statement vs Extracted Question Statement
+        # 2. Original Question Statement vs Extracted Question Statement (EN & HI Independently)
         # ---------------------------------------------------------------------
         q_sim = self._normalized_similarity(question.raw_text_en, question.text_en)
-        # Also verify structural token preservation (numbers and key mathematical identifiers)
         numbers_preserved = self._numeric_tokens_preserved(
             question.raw_text_en, question.text_en
+        )
+        en_corruption_issues = self.math_extractor.detect_math_or_variable_corruption(
+            question.text_en
         )
         q_matches = (
             bool(question.text_en and question.text_en.strip())
             and bool(question.raw_text_en and question.raw_text_en.strip())
             and q_sim >= 0.80
             and numbers_preserved
+            and not en_corruption_issues
         )
         comparisons.append(
             FieldComparison(
@@ -135,17 +140,72 @@ class SourceVerificationEngine:
                     None
                     if q_matches
                     else (
-                        "Numeric tokens altered between raw source and extracted text."
-                        if not numbers_preserved
-                        else "Extracted question text is empty or diverges excessively from raw source."
+                        f"Math/variable corruption in question_text_en: {'; '.join(en_corruption_issues)}"
+                        if en_corruption_issues
+                        else (
+                            "Numeric tokens altered between raw source and extracted text."
+                            if not numbers_preserved
+                            else "Extracted question text is empty or diverges excessively from raw source."
+                        )
                     )
                 ),
             )
         )
         if not q_matches:
-            blocking_errors.append(
-                f"Question text mismatch, missing raw evidence, or altered numeric values (similarity={q_sim:.2f}, numbers_ok={numbers_preserved})."
+            if en_corruption_issues:
+                blocking_errors.append(
+                    f"Question text mismatch / variable corruption in text_en: {'; '.join(en_corruption_issues)}"
+                )
+            else:
+                blocking_errors.append(
+                    f"Question text mismatch, missing raw evidence, or altered numeric values (similarity={q_sim:.2f}, numbers_ok={numbers_preserved})."
+                )
+
+        # Independent Hindi stem verification (`Condition #4`)
+        if question.language_mode != LanguageMode.ENGLISH_ONLY:
+            hi_raw_val = question.raw_text_hi or question.text_hi or ""
+            hi_ext_val = question.text_hi or ""
+            hi_sim = (
+                self._normalized_similarity(hi_raw_val, hi_ext_val)
+                if hi_raw_val and hi_ext_val
+                else (1.0 if not hi_raw_val and not hi_ext_val else 0.0)
             )
+            hi_nums_ok = self._numeric_tokens_preserved(hi_raw_val, hi_ext_val)
+            hi_corruption_issues = self.math_extractor.detect_math_or_variable_corruption(
+                question.text_hi
+            )
+            hi_matches = (
+                bool(hi_ext_val.strip())
+                and hi_sim >= 0.78
+                and hi_nums_ok
+                and not hi_corruption_issues
+            )
+            comparisons.append(
+                FieldComparison(
+                    field_name="question_text_hi",
+                    original_value=hi_raw_val,
+                    extracted_value=hi_ext_val,
+                    matches=hi_matches,
+                    similarity_score=hi_sim,
+                    discrepancy_reason=(
+                        None
+                        if hi_matches
+                        else (
+                            f"Math/variable corruption in question_text_hi: {'; '.join(hi_corruption_issues)}"
+                            if hi_corruption_issues
+                            else "Missing or corrupted Hindi question stem (text_hi)."
+                        )
+                    ),
+                )
+            )
+            if hi_corruption_issues:
+                blocking_errors.append(
+                    f"Question text mismatch / displaced variable corruption in text_hi: {'; '.join(hi_corruption_issues)}"
+                )
+            elif hi_raw_val.strip() and hi_ext_val.strip() and (hi_sim < 0.78 or not hi_nums_ok):
+                blocking_errors.append(
+                    f"Question text_hi mismatch or altered numeric values (similarity={hi_sim:.2f}, numbers_ok={hi_nums_ok})."
+                )
 
         # ---------------------------------------------------------------------
         # 3. Multi-Source Cross-Verification (Native PDF vs OCR vs Gemini Vision)
@@ -233,7 +293,7 @@ class SourceVerificationEngine:
                 )
 
         # ---------------------------------------------------------------------
-        # 5. Option Count, Option Order, Option Completeness & Spatial Mapping
+        # 5. Option Count, Option Order, Option Completeness & Individual Option Verification (Condition #4)
         # ---------------------------------------------------------------------
         opt_ids = [o.option_id for o in question.options]
         opt_count = len(question.options)
@@ -250,17 +310,75 @@ class SourceVerificationEngine:
             bool((o.text_en and o.text_en.strip()) or o.svg_code or o.diagram_asset or o.image_url)
             for o in question.options
         )
-        # Verify each option against its raw_text_en
+
+        # Verify each individual option (A..F) separately (Conditions #3, #4, #5)
         per_option_match = True
         for o in question.options:
-            if o.raw_text_en and o.text_en:
-                if self._normalized_similarity(o.raw_text_en, o.text_en) < 0.75:
+            has_opt_crop = bool(
+                o.image_url
+                or (o.diagram_asset and o.diagram_asset.file_path)
+                or any(
+                    d.target_role == f"option_{o.option_id}" and d.file_path
+                    for d in question.diagram_assets
+                )
+            )
+            opt_corruption = (
+                self.math_extractor.detect_math_or_variable_corruption(o.text_en)
+                + self.math_extractor.detect_math_or_variable_corruption(o.text_hi)
+            )
+            if opt_corruption:
+                per_option_match = False
+                blocking_errors.append(
+                    f"Options integrity failure on Option ({o.option_id}): {'; '.join(opt_corruption)}"
+                )
+
+            if o.has_stacked_fraction or o.has_unrendered_vector_math:
+                # 2D stacked fraction or vector math option MUST have an exact-column crop (`image_url`)
+                if not has_opt_crop:
                     per_option_match = False
-                if not self._numeric_tokens_preserved(o.raw_text_en, o.text_en):
+                    blocking_errors.append(
+                        f"Options integrity failure on Option ({o.option_id}): 2D stacked fraction / vector math option is missing mandatory 300-DPI crop (imageUrl)."
+                    )
+                elif not o.is_visual_verified:
+                    review_warnings.append(
+                        f"Q{question.question_number} Option ({o.option_id}): Unverified 2D vector-math / stacked-fraction crop requires visual review (NEEDS_REVIEW)."
+                    )
+                # Ensure flattened garbage text was cleared when 2D fraction crop is authoritative
+                if o.text_en and o.text_en.strip():
                     per_option_match = False
+                    blocking_errors.append(
+                        f"Options integrity failure on Option ({o.option_id}): Flattened 2D fraction text '{o.text_en}' was not cleared alongside option crop."
+                    )
+            else:
+                if o.raw_text_en and o.text_en:
+                    if self._normalized_similarity(o.raw_text_en, o.text_en) < 0.75:
+                        per_option_match = False
+                    if not self._numeric_tokens_preserved(o.raw_text_en, o.text_en):
+                        per_option_match = False
+                elif has_opt_crop and not o.is_visual_verified:
+                    review_warnings.append(
+                        f"Q{question.question_number} Option ({o.option_id}): Option image crop is not visually verified (NEEDS_REVIEW)."
+                    )
+
+            comparisons.append(
+                FieldComparison(
+                    field_name=f"option_{o.option_id}",
+                    original_value=o.raw_text_en or f"crop:{has_opt_crop}",
+                    extracted_value=o.text_en or (f"imageUrl:{o.image_url}" if has_opt_crop else ""),
+                    matches=(not opt_corruption) and (
+                        has_opt_crop
+                        if (o.has_stacked_fraction or o.has_unrendered_vector_math)
+                        else bool((o.text_en and o.text_en.strip()) or has_opt_crop or o.svg_code)
+                    ),
+                    similarity_score=1.0 if not opt_corruption else 0.0,
+                    discrepancy_reason=(
+                        "; ".join(opt_corruption) if opt_corruption else None
+                    ),
+                )
+            )
 
         distinct_texts = [
-            (o.text_en.strip() or o.svg_code or f"asset_{o.option_id}")
+            (o.text_en.strip() or o.svg_code or o.image_url or f"asset_{o.option_id}")
             for o in question.options
         ]
         all_distinct = len(set(distinct_texts)) == opt_count if opt_count >= min_opts else False
@@ -279,7 +397,7 @@ class SourceVerificationEngine:
                     f"({o.option_id}) {o.raw_text_en}" for o in question.options
                 ),
                 extracted_value=" | ".join(
-                    f"({o.option_id}) {o.text_en}" for o in question.options
+                    f"({o.option_id}) {o.text_en or o.image_url or ''}" for o in question.options
                 ),
                 matches=opts_ok,
                 similarity_score=1.0 if opts_ok else 0.4,
@@ -321,7 +439,7 @@ class SourceVerificationEngine:
                 blocking_errors.append("Linked reading passage failed verification.")
 
         # ---------------------------------------------------------------------
-        # 7. Mathematical Expressions Verification (Zero LaTeX & Zero Unresolved Glyphs)
+        # 7. Mathematical Expressions, Vector Primitives & Zero-Width Verification (ADR-002 / ADR-004)
         # ---------------------------------------------------------------------
         all_texts_to_check = (
             [question.text_en, question.text_hi or ""]
@@ -332,19 +450,55 @@ class SourceVerificationEngine:
 
         has_latex_residue = bool(LATEX_RESIDUE_RE.search(combined_all))
         has_pua_glyphs = bool(PUA_UNMAPPED_RE.search(combined_all))
-        math_ok = not has_latex_residue and not has_pua_glyphs
+        has_zero_width_in_final = "\u200b" in combined_all
+
+        has_stem_vector_primitives = bool(
+            question.has_unrendered_vector_math
+            or question.vector_radical_count > 0
+            or question.vector_fraction_bar_count > 0
+        )
+        has_question_math_crop = bool(
+            question.image_url
+            or any(
+                d.target_role == "question" and d.file_path
+                for d in question.diagram_assets
+            )
+        )
+        missing_stem_math_crop = bool(
+            has_stem_vector_primitives and not has_question_math_crop
+        )
+
+        math_ok = (
+            not has_latex_residue
+            and not has_pua_glyphs
+            and not has_zero_width_in_final
+            and not missing_stem_math_crop
+        )
 
         comparisons.append(
             FieldComparison(
                 field_name="mathematical_expressions",
-                original_value=", ".join(question.raw_math_fragments) or "Standard text/math",
-                extracted_value=", ".join(question.normalized_math_fragments) or "Unicode normalized",
+                original_value=(
+                    f"radicals={question.vector_radical_count}, "
+                    f"fraction_bars={question.vector_fraction_bar_count}, "
+                    f"fragments={','.join(question.raw_math_fragments) or 'standard'}"
+                ),
+                extracted_value=(
+                    f"unicode_ok={not has_latex_residue}, "
+                    f"stem_crop={has_question_math_crop}, "
+                    f"visual_verified={question.is_visual_verified}"
+                ),
                 matches=math_ok,
                 similarity_score=1.0 if math_ok else 0.0,
                 discrepancy_reason=(
                     None
                     if math_ok
-                    else f"Math error: latex_residue={has_latex_residue}, unresolved_glyphs={has_pua_glyphs}"
+                    else (
+                        f"Math error: latex_residue={has_latex_residue}, "
+                        f"unresolved_glyphs={has_pua_glyphs}, "
+                        f"zero_width_residue={has_zero_width_in_final}, "
+                        f"missing_stem_math_crop={missing_stem_math_crop}"
+                    )
                 ),
             )
         )
@@ -354,6 +508,22 @@ class SourceVerificationEngine:
             blocking_errors.append(
                 "Unresolved Private Use Area (PUA) or detached KaTeX glyph detected."
             )
+        if has_zero_width_in_final:
+            blocking_errors.append(
+                "Question text mismatch: Residual zero-width space (\\u200b) math placeholder detected in final CBT text."
+            )
+        if missing_stem_math_crop:
+            blocking_errors.append(
+                "Question text mismatch: Unrendered vector math primitive (Bezier radical / fraction bar) in stem is missing mandatory 300-DPI stem crop (imageUrl)."
+            )
+        elif has_stem_vector_primitives and not question.is_visual_verified:
+            review_warnings.append(
+                f"Q{question.question_number}: Stem contains vector math primitives (radicals={question.vector_radical_count}, fraction_bars={question.vector_fraction_bar_count}) with unverified image crop; mandatory NEEDS_REVIEW."
+            )
+        if question.has_zero_width_math_artifact and not question.is_visual_verified:
+            review_warnings.append(
+                f"Q{question.question_number}: Source contained zero-width (\\u200b) KaTeX math artifact requiring visual verification (NEEDS_REVIEW)."
+            )
 
         # ---------------------------------------------------------------------
         # 8. Visual Diagrams & SVG Correspondence
@@ -362,6 +532,7 @@ class SourceVerificationEngine:
             has_question_visual = bool(
                 (question.svg_question and "<svg" in question.svg_question and "</svg>" in question.svg_question)
                 or len(question.diagram_assets) > 0
+                or question.image_url
             )
             # If svg_options are provided, they must match option count and each be valid SVG
             svg_opts_valid = True
@@ -510,16 +681,18 @@ class SourceVerificationEngine:
             )
 
         # ---------------------------------------------------------------------
-        # Final Authoritative Status Determination
+        # Final Authoritative Status Determination (Conditions #3, #4, #5)
         # ---------------------------------------------------------------------
         if blocking_errors:
             if any(
                 "mismatch" in err.lower()
+                or "corruption" in err.lower()
                 or "latex" in err.lower()
                 or "html" in err.lower()
-                or "textHi=null" in err
+                or "texthi=null" in err.lower()
                 or "illegally copied" in err.lower()
                 or "options integrity" in err.lower()
+                or "zero-width" in err.lower()
                 for err in blocking_errors
             ):
                 status = VerificationStatus.MISMATCH

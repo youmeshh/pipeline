@@ -267,6 +267,8 @@ class SelfCorrectionEngine:
                 )
                 question.text_hi = res_hi.normalized_text
             for opt in question.options:
+                if (opt.has_stacked_fraction or opt.has_unrendered_vector_math) and opt.text_en == "":
+                    continue
                 opt.text_en = self.math_extractor.normalize_math_to_unicode(
                     opt.raw_text_en or opt.text_en, had_detached_katex=True
                 ).normalized_text

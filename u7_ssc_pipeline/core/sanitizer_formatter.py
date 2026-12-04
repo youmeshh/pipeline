@@ -69,9 +69,11 @@ class SanitizerFormatter:
             warnings.append("Stripped residual raw HTML tags.")
             working = HTML_TAG_STRIP_RE.sub("", working)
 
-        # 3. Normalize mathematical notation to strict Unicode
+        # 3. Normalize mathematical notation to strict Unicode and strip zero-width artifacts
         math_res = self.math_extractor.normalize_math_to_unicode(working)
-        working = math_res.normalized_text
+        working = self.math_extractor.strip_zero_width_artifacts(
+            math_res.normalized_text
+        )
         warnings.extend(math_res.warnings)
 
         # 4. Check if any residual LaTeX backslash command survived
@@ -129,6 +131,17 @@ class SanitizerFormatter:
 
         # Sanitize options
         for opt in question.options:
+            # ADR-002 Lossless 2D Math Option Policy:
+            # When an option has stacked 2D fractions or unrendered vector math and `text_en` was
+            # intentionally cleared to `""` so the 300-DPI PNG crop (`image_url`) is authoritative,
+            # never resurrect flattened garbage from `opt.raw_text_en`!
+            if (opt.has_stacked_fraction or opt.has_unrendered_vector_math) and opt.text_en == "":
+                opt.text_en = ""
+                opt.text_hi = None if is_english_section else ""
+                if is_english_section:
+                    opt.raw_text_hi = None
+                continue
+
             opt_en, opt_warn_en = self.sanitize_text(opt.text_en or opt.raw_text_en)
             opt.text_en = opt_en or ""
             question.extraction_warnings.extend(opt_warn_en)

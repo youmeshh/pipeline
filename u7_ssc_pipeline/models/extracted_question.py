@@ -151,6 +151,9 @@ class ExtractedOption:
     ocr_confidence: Optional[float] = None
     has_math: bool = False
     is_multiline: bool = False
+    has_unrendered_vector_math: bool = False
+    has_stacked_fraction: bool = False
+    is_visual_verified: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -167,6 +170,9 @@ class ExtractedOption:
             "ocr_confidence": self.ocr_confidence,
             "has_math": self.has_math,
             "is_multiline": self.is_multiline,
+            "has_unrendered_vector_math": self.has_unrendered_vector_math,
+            "has_stacked_fraction": self.has_stacked_fraction,
+            "is_visual_verified": self.is_visual_verified,
         }
 
 
@@ -314,15 +320,21 @@ class ExtractedQuestion:
 
     # Visual / Diagram Attributes
     is_visual: bool = False
+    image_url: Optional[str] = None
     svg_question: Optional[str] = None
     svg_options: Optional[List[str]] = None
     diagram_assets: List[DiagramAsset] = field(default_factory=list)
+    is_visual_verified: bool = False
 
     # Math & Rich Text Flags
     has_math_expressions: bool = False
     raw_math_fragments: List[str] = field(default_factory=list)
     normalized_math_fragments: List[str] = field(default_factory=list)
     has_detached_katex: bool = False
+    has_unrendered_vector_math: bool = False
+    vector_radical_count: int = 0
+    vector_fraction_bar_count: int = 0
+    has_zero_width_math_artifact: bool = False
     rich_formatting_markers: List[str] = field(default_factory=list)
 
     # Answer Key Evidence
@@ -350,6 +362,12 @@ class ExtractedQuestion:
             self.native_extracted_text = self.raw_text_en
 
     def to_dict(self) -> Dict[str, Any]:
+        primary_img = self.image_url
+        if not primary_img:
+            for d in self.diagram_assets:
+                if d.target_role == "question" and d.file_path:
+                    primary_img = d.file_path
+                    break
         return {
             "question_id": self.question_id,
             "question_number": self.question_number,
@@ -371,6 +389,8 @@ class ExtractedQuestion:
             "passage": self.passage.to_dict() if self.passage else None,
             "options": [opt.to_dict() for opt in self.options],
             "is_visual": self.is_visual,
+            "image_url": primary_img,
+            "is_visual_verified": self.is_visual_verified,
             "svg_question": self.svg_question,
             "svg_options": self.svg_options,
             "diagram_assets": [d.to_dict() for d in self.diagram_assets],
@@ -378,6 +398,10 @@ class ExtractedQuestion:
             "raw_math_fragments": self.raw_math_fragments,
             "normalized_math_fragments": self.normalized_math_fragments,
             "has_detached_katex": self.has_detached_katex,
+            "has_unrendered_vector_math": self.has_unrendered_vector_math,
+            "vector_radical_count": self.vector_radical_count,
+            "vector_fraction_bar_count": self.vector_fraction_bar_count,
+            "has_zero_width_math_artifact": self.has_zero_width_math_artifact,
             "rich_formatting_markers": self.rich_formatting_markers,
             "answer_evidence": (
                 self.answer_evidence.to_dict() if self.answer_evidence else None

@@ -279,15 +279,19 @@ class U7SSCPipeline:
         page_katex_spans: Dict[int, List[RichTextSpan]],
         pdf_path: Path,
         diagram_output_dir: Path,
+        page_fraction_bars: Optional[Dict[int, List[BoundingBox]]] = None,
+        page_radical_boxes: Optional[Dict[int, List[BoundingBox]]] = None,
     ) -> None:
         """
         Bind extracted page diagrams (vector matrices like Q213 and non-watermark embedded figures)
-        to their matching questions/options, and render 300-DPI cropped images for any
-        pure-KaTeX or vector-math options (`Q255, Q264, Q267, Q275`) where text is empty/partial.
+        to their matching questions/options, render 300-DPI stem math crops for questions with
+        unrendered vector radicals/fractions (`Q59, Q60, Q62, Q68, Q69, Q70`), and render
+        exact-column 300-DPI cropped images for 2D/vector-math options (`Q55, Q64, Q67 Opt B/C, Q69, Q75 Opt C`)
+        with zero neighbor spillover (`Condition #3`).
         """
         crop_dpi = getattr(self.config.resources, "high_res_crop_dpi", 300) or 300
 
-        # Group questions by page so we know each question's vertical territory `[q_y0 - 8.5, next_q_y0 - 8.5)`
+        # Group questions by page so we know each question's vertical territory
         questions_by_page: Dict[int, List[ExtractedQuestion]] = {}
         for q in questions:
             questions_by_page.setdefault(q.source_page, []).append(q)
@@ -296,6 +300,8 @@ class U7SSCPipeline:
             page_qs.sort(key=lambda item: item.question_bbox.y0 if item.question_bbox else 0.0)
             candidates = page_candidate_regions.get(p_num, [])
             katex_spans_on_page = page_katex_spans.get(p_num, [])
+            p_bars = (page_fraction_bars or {}).get(p_num, [])
+            p_rads = (page_radical_boxes or {}).get(p_num, [])
 
             for idx, q in enumerate(page_qs):
                 if not q.question_bbox:
@@ -307,7 +313,7 @@ class U7SSCPipeline:
                     else None
                 )
 
-                # 1. Group detached KaTeX spans using `q_y0 - 8.5 <= y < next_q_y0 - 8.5` (Bug #6)
+                # 1. Group detached KaTeX spans using `q_y0 - 8.5 <= y < next_q_y0 - 8.5`
                 band_katex = self.math_extractor.filter_katex_spans_for_question_band(
                     katex_spans_on_page, q_y0=q_y0, next_q_y0=next_q_y0, numerator_top_offset=8.5
                 )
@@ -315,7 +321,7 @@ class U7SSCPipeline:
                     q.has_detached_katex = True
                     q.has_math_expressions = True
 
-                # 2. Link vector matrix & embedded raster diagrams inside this question band (Bug #7)
+                # 2. Link vector matrix & embedded raster diagrams inside this question band
                 band_candidates: List[Tuple[BoundingBox, str, bool]] = []
                 upper_y = (next_q_y0 - 4.0) if next_q_y0 is not None else 855.0
                 for reg_bbox, asset_type, is_matrix in candidates:
@@ -346,36 +352,155 @@ class U7SSCPipeline:
                         q.diagram_assets.extend(linked_assets)
                         q.is_visual = True
                         for asset in linked_assets:
-                            if asset.target_role.startswith("option_"):
+                            if asset.target_role == "question" and asset.file_path and not q.image_url:
+                                q.image_url = asset.file_path
+                            elif asset.target_role.startswith("option_"):
                                 target_oid = asset.target_role.replace("option_", "")
                                 for opt in q.options:
                                     if opt.option_id == target_oid:
                                         opt.diagram_asset = asset
                                         opt.image_url = asset.file_path
 
-                # 3. For any option slot that has empty/partial text or detached KaTeX spans (`Q255, Q264, Q267, Q275`),
-                # render a 300-DPI cropped PNG of that option slot and attach `image_url` so fractions/radicals are never lost (Bug #6).
-                for opt in q.options:
-                    opt_is_empty = not (opt.text_en and opt.text_en.strip())
-                    opt_has_katex = False
-                    if opt.bbox and band_katex:
-                        for ksp in band_katex:
-                            if (
-                                abs(ksp.bbox.y0 - opt.bbox.y0) <= 14.0
-                                and ksp.bbox.x0 >= opt.bbox.x0 - 8.0
-                                and ksp.bbox.x0 <= opt.bbox.x1 + 90.0
-                            ):
-                                opt_has_katex = True
-                                break
+                # 3. Step 8B: Stem 2D / Radical Crop Rendering (`Q59, Q60, Q62, Q68, Q69, Q70`)
+                # When a question stem contains unrendered vector radicals ('c') or fraction bars ('re'),
+                # render a tight 300-DPI PNG crop of the stem region (clamped strictly above the first option row)
+                # and bind `q.image_url` while keeping `q.text_en` populated and `q.is_visual_verified = False`.
+                if (
+                    (q.has_unrendered_vector_math or q.vector_radical_count > 0 or q.vector_fraction_bar_count > 0)
+                    and not q.image_url
+                    and pdf_path.exists()
+                ):
+                    same_page_opt_boxes = [
+                        ob for ob in opt_bboxes.values() if ob.page_number == p_num
+                    ]
+                    first_opt_y0: Optional[float] = (
+                        min(ob.y0 for ob in same_page_opt_boxes)
+                        if same_page_opt_boxes
+                        else None
+                    )
+                    stem_crop_y0 = max(0.0, q_y0 - 10.5)
+                    stem_crop_y1 = q.question_bbox.y1 + 6.0
+                    if first_opt_y0 is not None:
+                        stem_crop_y1 = min(stem_crop_y1, first_opt_y0 - 2.0)
+                    if next_q_y0 is not None:
+                        stem_crop_y1 = min(stem_crop_y1, next_q_y0 - 2.0)
+                    stem_crop_y1 = max(stem_crop_y0 + 16.0, min(840.0, stem_crop_y1))
+                    stem_crop_x0 = max(0.0, q.question_bbox.x0 - 4.0)
+                    stem_crop_x1 = min(590.0, max(q.question_bbox.x1 + 10.0, 520.0))
 
-                    if (opt_is_empty or opt_has_katex) and opt.bbox and pdf_path.exists():
-                        # Expand option crop box to include the full option slot (e.g. width >= 110pt, height >= 22pt)
+                    stem_bbox = BoundingBox(
+                        page_number=p_num,
+                        x0=stem_crop_x0,
+                        y0=stem_crop_y0,
+                        x1=stem_crop_x1,
+                        y1=stem_crop_y1,
+                    )
+                    try:
+                        diagram_output_dir.mkdir(parents=True, exist_ok=True)
+                        png_bytes = self.loader.render_page_region_png_bytes(
+                            pdf_path, p_num, bbox=stem_bbox, dpi=crop_dpi
+                        )
+                        sha_hex = hashlib.sha256(png_bytes).hexdigest()
+                        asset_id = f"Q{q.question_number:03d}_P{p_num:02d}_question_math"
+                        out_file = diagram_output_dir / f"{asset_id}.png"
+                        out_file.write_bytes(png_bytes)
+                        q_asset = DiagramAsset(
+                            asset_id=asset_id,
+                            question_number=q.question_number,
+                            page_number=p_num,
+                            bbox=stem_bbox,
+                            asset_type="vector_math_stem_crop",
+                            file_path=str(out_file),
+                            sha256_hash=sha_hex,
+                            width_px=int(stem_bbox.width * (crop_dpi / 72.0)),
+                            height_px=int(stem_bbox.height * (crop_dpi / 72.0)),
+                            target_role="question",
+                            is_matrix_diagram=False,
+                        )
+                        q.image_url = str(out_file)
+                        q.is_visual_verified = False
+                        if q_asset not in q.diagram_assets:
+                            q.diagram_assets.append(q_asset)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to render 300-DPI stem math crop for Q%d: %s",
+                            q.question_number,
+                            exc,
+                        )
+
+                # 4. Step 8C: Exact-Column Option Crop Rendering (`Q55, Q64, Q67 Opt B/C, Q69, Q75 Opt C`)
+                # Never use `opt.bbox.x1 + 90.0` (which spilled from Option B into Option A on Q67)!
+                # Compute each option's exact horizontal column interval `[col_left, col_right_bound]`
+                # bounded strictly by the next option on the same horizontal row (`next_col_x0 - 2.0`).
+                for opt in q.options:
+                    if not opt.bbox:
+                        continue
+                    col_left = max(0.0, opt.bbox.x0 - 4.0)
+                    right_neighbors = [
+                        other.bbox.x0
+                        for other in q.options
+                        if other.option_id != opt.option_id
+                        and other.bbox is not None
+                        and other.bbox.page_number == opt.bbox.page_number
+                        and abs(other.bbox.y0 - opt.bbox.y0) <= 14.0
+                        and other.bbox.x0 > opt.bbox.x0 + 8.0
+                    ]
+                    if right_neighbors:
+                        col_right_bound = min(right_neighbors) - 2.0
+                    else:
+                        col_right_bound = min(
+                            508.0, max(opt.bbox.x1 + 12.0, opt.bbox.x0 + 115.0)
+                        )
+                    col_right_bound = max(col_left + 18.0, col_right_bound)
+
+                    # Check if a vector fraction bar or radical box falls strictly inside this option's column
+                    col_bars = [
+                        b
+                        for b in p_bars
+                        if b.page_number == opt.bbox.page_number
+                        and col_left <= ((b.x0 + b.x1) / 2.0) <= col_right_bound
+                        and (opt.bbox.y0 - 11.0) <= ((b.y0 + b.y1) / 2.0) <= (opt.bbox.y1 + 11.0)
+                    ]
+                    col_rads = [
+                        r
+                        for r in p_rads
+                        if r.page_number == opt.bbox.page_number
+                        and col_left <= r.x0 <= col_right_bound
+                        and (opt.bbox.y0 - 11.0) <= ((r.y0 + r.y1) / 2.0) <= (opt.bbox.y1 + 11.0)
+                    ]
+                    if col_bars:
+                        opt.has_stacked_fraction = True
+                        opt.has_unrendered_vector_math = True
+                    if col_rads:
+                        opt.has_unrendered_vector_math = True
+
+                    opt_is_empty = not (opt.text_en and opt.text_en.strip())
+                    # If an option has stacked fractions or unrendered vector math, ensure flattened text is cleared
+                    if opt.has_stacked_fraction or opt.has_unrendered_vector_math:
+                        opt.text_en = ""
+                        opt.text_hi = (
+                            None
+                            if q.language_mode == LanguageMode.ENGLISH_ONLY
+                            else ""
+                        )
+                        opt_is_empty = True
+
+                    opt_needs_crop = bool(
+                        opt_is_empty
+                        or opt.has_stacked_fraction
+                        or opt.has_unrendered_vector_math
+                    )
+
+                    if opt_needs_crop and pdf_path.exists():
+                        all_opt_boxes = [opt.bbox] + col_bars + col_rads
+                        min_y0 = min(b.y0 for b in all_opt_boxes)
+                        max_y1 = max(b.y1 for b in all_opt_boxes)
                         slot_bbox = BoundingBox(
                             page_number=p_num,
-                            x0=max(0.0, opt.bbox.x0 - 4.0),
-                            y0=max(0.0, opt.bbox.y0 - 8.5),
-                            x1=min(590.0, max(opt.bbox.x1 + 12.0, opt.bbox.x0 + 115.0)),
-                            y1=min(840.0, max(opt.bbox.y1 + 8.5, opt.bbox.y0 + 22.0)),
+                            x0=col_left,
+                            y0=max(0.0, min_y0 - 8.5),
+                            x1=min(590.0, col_right_bound),
+                            y1=min(840.0, max(max_y1 + 8.5, min_y0 + 22.0)),
                         )
                         try:
                             diagram_output_dir.mkdir(parents=True, exist_ok=True)
@@ -402,6 +527,7 @@ class U7SSCPipeline:
                             opt.diagram_asset = opt_asset
                             opt.image_url = str(out_file)
                             opt.has_math = True
+                            opt.is_visual_verified = False
                             if opt_asset not in q.diagram_assets:
                                 q.diagram_assets.append(opt_asset)
                         except Exception as exc:
@@ -455,10 +581,12 @@ class U7SSCPipeline:
             LanguageMode.BILINGUAL_EN_HI,
         )
 
-        # Track per-page raw drawings, embedded image rects, and KaTeX spans for post-segmentation binding
+        # Track per-page raw drawings, embedded image rects, KaTeX spans, and vector math primitives
         page_vector_clusters: Dict[int, List[Tuple[BoundingBox, bool]]] = {}
         page_image_bboxes: Dict[int, List[Dict[str, Any]]] = {}
         page_katex_spans: Dict[int, List[RichTextSpan]] = {}
+        page_fraction_bars: Dict[int, List[BoundingBox]] = {}
+        page_radical_boxes: Dict[int, List[BoundingBox]] = {}
         xref_page_occurrences: Counter[int] = Counter()
         valid_page_count = 0
 
@@ -474,6 +602,8 @@ class U7SSCPipeline:
             raw_page = self.loader.extract_page_raw_dict(path, p_num)
             drawings = raw_page.get("drawings") or []
             img_bboxes = raw_page.get("image_bboxes") or []
+            page_w = float(raw_page.get("width") or 595.9)
+            page_h = float(raw_page.get("height") or 842.0)
             page_image_bboxes[p_num] = img_bboxes
 
             # Count unique page occurrences per XObject xref so we can filter repeated watermarks/logos (>=50% pages)
@@ -481,29 +611,77 @@ class U7SSCPipeline:
             for xr in seen_xrefs_on_page:
                 xref_page_occurrences[xr] += 1
 
-            # 1. Cluster vector drawings to detect matrix grids (e.g. Q213) and vector figures (Bug #7)
+            # 1. Cluster vector drawings to detect matrix grids (e.g. Q213) and vector figures
             vector_clusters = self.diagram_extractor.cluster_vector_drawings(
-                page_number=p_num, drawings=drawings
+                page_number=p_num,
+                drawings=drawings,
+                page_width=page_w,
+                page_height=page_h,
             )
             page_vector_clusters[p_num] = vector_clusters
             matrix_boxes = [c_box for c_box, is_mat in vector_clusters if is_mat]
 
-            # 2. Parse spans (including Prepp Type3 bold detection) and apply vector underline detection
-            #    while excluding matrix/table border rects so grid lines never fake underlines (Bug #7)
-            direct_spans = self.loader.parse_spans_from_text_dict(
-                p_num, raw_page.get("text_dict", {})
+            # 1b. Extract clipped vector math primitives (Bezier 'c' radicals and candidate 're' fraction bars)
+            p_rads, raw_p_bars = self.math_extractor.extract_vector_math_primitives(
+                page_number=p_num,
+                drawings=drawings,
+                page_width=page_w,
+                page_height=page_h,
+                exclude_boxes=matrix_boxes,
             )
+
+            # 2. Parse spans using character-level rawdict intra-span splitting when available (fixes Q74/Q75 HI),
+            #    falling back to text_dict, and apply vector underline detection
+            raw_dict = raw_page.get("raw_dict")
+            if raw_dict and raw_dict.get("blocks"):
+                direct_spans = self.loader.parse_spans_from_raw_dict(p_num, raw_dict)
+            else:
+                direct_spans = self.loader.parse_spans_from_text_dict(
+                    p_num, raw_page.get("text_dict", {})
+                )
+
+            # Filter candidate fraction bars: a true fraction bar either has a denominator/math span below it
+            # (`bar.y0 - 2.0 <= sp.y0 <= bar.y1 + 11.0`) or a KaTeX/\u200b/numeric span above and below it,
+            # whereas a prose underline sits below text with no denominator span immediately beneath it.
+            p_bars: List[BoundingBox] = []
+            for bar in raw_p_bars:
+                has_span_below = any(
+                    not (sp.bbox.x1 < bar.x0 - 3.0 or sp.bbox.x0 > bar.x1 + 3.0)
+                    and (bar.y0 - 1.5) <= sp.bbox.y0 <= (bar.y1 + 11.5)
+                    and (
+                        "\u200b" in sp.text
+                        or any(ch.isdigit() for ch in sp.text)
+                        or any(kw in sp.font_name.lower() for kw in ("katex", "cmmi", "cmsy", "cmex", "math"))
+                        or len(sp.text.strip()) <= 6
+                    )
+                    for sp in direct_spans
+                )
+                has_katex_near = any(
+                    not (sp.bbox.x1 < bar.x0 - 4.0 or sp.bbox.x0 > bar.x1 + 4.0)
+                    and abs(((sp.bbox.y0 + sp.bbox.y1) / 2.0) - ((bar.y0 + bar.y1) / 2.0)) <= 10.0
+                    and (
+                        "\u200b" in sp.text
+                        or any(kw in sp.font_name.lower() for kw in ("katex", "cmmi", "cmsy", "cmex", "math"))
+                    )
+                    for sp in direct_spans
+                )
+                if has_span_below or has_katex_near:
+                    p_bars.append(bar)
+
+            page_radical_boxes[p_num] = p_rads
+            page_fraction_bars[p_num] = p_bars
+
             h_underline_boxes = self.rich_detector.extract_horizontal_underline_boxes_from_drawings(
                 page_number=p_num,
                 drawings=drawings,
-                matrix_or_table_boxes=matrix_boxes,
+                matrix_or_table_boxes=matrix_boxes + p_bars,
             )
             if h_underline_boxes:
                 direct_spans = self.rich_detector.detect_vector_underlines_on_spans(
                     direct_spans, h_underline_boxes
                 )
 
-            # Record KaTeX / math font spans on this page for band grouping (`q_y0 - 8.5 <= y < next_q_y0 - 8.5`)
+            # Record KaTeX / math font spans on this page for band grouping
             page_katex_spans[p_num] = [
                 sp
                 for sp in direct_spans
@@ -514,7 +692,8 @@ class U7SSCPipeline:
             ]
 
             direct_lines = self.text_extractor.sort_and_group_spans_into_lines(
-                direct_spans
+                direct_spans,
+                fraction_bars=p_bars,
             )
 
             page_lines = direct_lines
@@ -578,7 +757,10 @@ class U7SSCPipeline:
 
         blocks: List[PageRegionBlock] = (
             self.layout_analyzer.segment_lines_into_blocks(
-                all_lines, initial_section=active_sec
+                all_lines,
+                initial_section=active_sec,
+                page_fraction_bars=page_fraction_bars,
+                page_radical_boxes=page_radical_boxes,
             )
         )
         primary_method = (
@@ -591,9 +773,11 @@ class U7SSCPipeline:
             source_filename=doc_meta.filename,
             source_sha256=doc_meta.sha256_hash,
             extraction_method=primary_method,
+            page_fraction_bars=page_fraction_bars,
+            page_radical_boxes=page_radical_boxes,
         )
 
-        # Bind vector matrix diagrams, non-watermark embedded images, and 300-DPI KaTeX option crops
+        # Bind vector matrix diagrams, non-watermark embedded images, stem math crops, and exact-column option crops
         diagram_dir = self.config.paths.output_cbt_dir / "assets" / Path(doc_meta.filename).stem
         self._bind_page_diagrams_and_katex_crops_to_questions(
             questions=questions,
@@ -601,6 +785,8 @@ class U7SSCPipeline:
             page_katex_spans=page_katex_spans,
             pdf_path=path,
             diagram_output_dir=diagram_dir,
+            page_fraction_bars=page_fraction_bars,
+            page_radical_boxes=page_radical_boxes,
         )
 
         artifact = self.process_extracted_questions(

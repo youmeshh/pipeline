@@ -139,6 +139,10 @@ class PDFLoader:
                 page = doc.load_page(page_number - 1)
                 rect = page.rect
                 text_dict = page.get_text("dict")
+                try:
+                    raw_dict = page.get_text("rawdict")
+                except Exception:
+                    raw_dict = None
                 drawings = page.get_drawings()
                 images = page.get_images(full=True)
                 image_bboxes: List[Dict[str, Any]] = []
@@ -159,6 +163,7 @@ class PDFLoader:
                     "width": float(rect.width),
                     "height": float(rect.height),
                     "text_dict": text_dict,
+                    "raw_dict": raw_dict,
                     "vector_drawing_count": len(drawings),
                     "drawings": drawings,
                     "image_list": images,
@@ -191,6 +196,42 @@ class PDFLoader:
         raise RuntimeError(
             "No supported PDF backend (PyMuPDF or pdfplumber) is installed in this environment."
         )
+
+    @staticmethod
+    def clip_bbox_to_page(
+        rect: Any,
+        page_width: float,
+        page_height: float,
+        page_number: int = 1,
+    ) -> Optional[BoundingBox]:
+        """
+        Clip a raw drawing or span rectangle `[x0, y0, x1, y1]` to `[0.0, 0.0, page_width, page_height]`.
+        Never discards Bezier 'c' radical paths just because raw unclipped `rect.x1 > page_width`
+        (e.g. Q60 radical paths where raw `rect.x1 ~ 3623-4220pt > 595.9pt`).
+        """
+        if rect is None:
+            return None
+        if isinstance(rect, BoundingBox):
+            pg = rect.page_number if page_number == 1 else page_number
+            raw_x0, raw_y0, raw_x1, raw_y1 = rect.x0, rect.y0, rect.x1, rect.y1
+        elif hasattr(rect, "x0") and hasattr(rect, "y0") and hasattr(rect, "x1") and hasattr(rect, "y1"):
+            pg = getattr(rect, "page_number", page_number) or page_number
+            raw_x0, raw_y0, raw_x1, raw_y1 = float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)
+        elif isinstance(rect, (tuple, list)) and len(rect) >= 4:
+            pg = page_number
+            raw_x0, raw_y0, raw_x1, raw_y1 = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
+        else:
+            return None
+
+        pw = max(1.0, float(page_width))
+        ph = max(1.0, float(page_height))
+        cx0 = max(0.0, min(pw, raw_x0))
+        cy0 = max(0.0, min(ph, raw_y0))
+        cx1 = max(0.0, min(pw, raw_x1))
+        cy1 = max(0.0, min(ph, raw_y1))
+        if cx1 <= cx0 or cy1 <= cy0:
+            return None
+        return BoundingBox(page_number=pg, x0=cx0, y0=cy0, x1=cx1, y1=cy1)
 
     def render_page_region_png_bytes(
         self,
@@ -249,6 +290,71 @@ class PDFLoader:
         )
 
     @staticmethod
+    def _build_span_from_raw_fields(
+        page_number: int,
+        text_val: str,
+        raw_bbox: Any,
+        raw_span: Dict[str, Any],
+    ) -> RichTextSpan:
+        font_name = str(raw_span.get("font", ""))
+        font_size = float(raw_span.get("size", 10.0))
+        flags = int(raw_span.get("flags", 0))
+
+        is_prepp_type3_bold = bool(
+            any(
+                t3_id in font_name
+                for t3_id in (
+                    "379",
+                    "399",
+                    "409",
+                    "420",
+                    "470",
+                    "485",
+                    "807",
+                    "825",
+                    "836",
+                    "838",
+                )
+            )
+            and (
+                "type3" in font_name.lower()
+                or "0 r" in font_name.lower()
+                or "t3" in font_name.lower()
+            )
+        )
+        is_super = bool(flags & 1) or bool(raw_span.get("is_superscript", False))
+        is_italic = bool(flags & 2) or ("italic" in font_name.lower())
+        is_bold = (
+            bool(flags & 16)
+            or ("bold" in font_name.lower())
+            or is_prepp_type3_bold
+            or bool(raw_span.get("is_bold", False))
+        )
+        is_underlined = bool(raw_span.get("is_underlined", False))
+        is_strike = bool(raw_span.get("is_strikethrough", False))
+        is_sub = bool(raw_span.get("is_subscript", False))
+
+        bbox = BoundingBox(
+            page_number=page_number,
+            x0=float(raw_bbox[0]),
+            y0=float(raw_bbox[1]),
+            x1=float(raw_bbox[2]),
+            y1=float(raw_bbox[3]),
+        )
+        return RichTextSpan(
+            text=text_val,
+            bbox=bbox,
+            font_name=font_name,
+            font_size=font_size,
+            is_bold=is_bold,
+            is_italic=is_italic,
+            is_underlined=is_underlined,
+            is_strikethrough=is_strike,
+            is_superscript=is_super,
+            is_subscript=is_sub,
+        )
+
+    @staticmethod
     def parse_spans_from_text_dict(
         page_number: int, text_dict: Dict[str, Any]
     ) -> List[RichTextSpan]:
@@ -265,65 +371,224 @@ class PDFLoader:
             for line in block.get("lines", []):
                 for raw_span in line.get("spans", []):
                     text_val = raw_span.get("text", "")
+                    if not text_val and "chars" in raw_span:
+                        text_val = "".join(str(c.get("c", "")) for c in raw_span.get("chars", []))
                     if not text_val:
                         continue
                     raw_bbox = raw_span.get("bbox", (0.0, 0.0, 0.0, 0.0))
-                    font_name = str(raw_span.get("font", ""))
-                    font_size = float(raw_span.get("size", 10.0))
-                    flags = int(raw_span.get("flags", 0))
-
-                    # PyMuPDF font flags: bit 0 = superscript (1), bit 1 = italic (2), bit 4 = bold (16)
-                    # Also detect Prepp custom bold/italic-bold Type3 fonts:
-                    # Type3 (379/399/409/420/470/485/807/825/836/838 0 R) where flags == 0
-                    is_prepp_type3_bold = bool(
-                        any(
-                            t3_id in font_name
-                            for t3_id in (
-                                "379",
-                                "399",
-                                "409",
-                                "420",
-                                "470",
-                                "485",
-                                "807",
-                                "825",
-                                "836",
-                                "838",
-                            )
-                        )
-                        and ("type3" in font_name.lower() or "0 r" in font_name.lower() or "t3" in font_name.lower())
-                    )
-                    is_super = bool(flags & 1) or bool(raw_span.get("is_superscript", False))
-                    is_italic = bool(flags & 2) or ("italic" in font_name.lower())
-                    is_bold = (
-                        bool(flags & 16)
-                        or ("bold" in font_name.lower())
-                        or is_prepp_type3_bold
-                        or bool(raw_span.get("is_bold", False))
-                    )
-                    is_underlined = bool(raw_span.get("is_underlined", False))
-                    is_strike = bool(raw_span.get("is_strikethrough", False))
-                    is_sub = bool(raw_span.get("is_subscript", False))
-
-                    bbox = BoundingBox(
-                        page_number=page_number,
-                        x0=float(raw_bbox[0]),
-                        y0=float(raw_bbox[1]),
-                        x1=float(raw_bbox[2]),
-                        y1=float(raw_bbox[3]),
-                    )
                     spans.append(
-                        RichTextSpan(
-                            text=text_val,
-                            bbox=bbox,
-                            font_name=font_name,
-                            font_size=font_size,
-                            is_bold=is_bold,
-                            is_italic=is_italic,
-                            is_underlined=is_underlined,
-                            is_strikethrough=is_strike,
-                            is_superscript=is_super,
-                            is_subscript=is_sub,
+                        PDFLoader._build_span_from_raw_fields(
+                            page_number=page_number,
+                            text_val=text_val,
+                            raw_bbox=raw_bbox,
+                            raw_span=raw_span,
                         )
                     )
         return spans
+
+    @staticmethod
+    def parse_spans_from_raw_dict(
+        page_number: int, raw_dict: Dict[str, Any]
+    ) -> List[RichTextSpan]:
+        """
+        Convert a PyMuPDF `get_text('rawdict')` structure into `RichTextSpan` objects,
+        splitting any multi-word span `[s.x0, s.x1]` that horizontally encloses an inline
+        span `other` (`other.x0 > s.x0 + 1.0` and `other.x1 < s.x1 - 1.0`) on the same
+        vertical row (`|mid_y_diff| <= 6.0pt`) at internal whitespace character boundaries
+        (`c["c"] == " "` or `next_char.x0 - prev_char.x1 >= 2.5pt`) surrounding `[other.x0, other.x1]`.
+        Fixes Q74 HI ('तो k के संभावित मान क्या हैं?') and Q75 HI ('त्रिज्या r है', 'बीच d की दूरी')
+        cleanly without fragmenting normal prose.
+        """
+        if not raw_dict or not isinstance(raw_dict, dict):
+            return []
+
+        raw_entries: List[Tuple[RichTextSpan, List[Dict[str, Any]], Dict[str, Any]]] = []
+        for block in raw_dict.get("blocks", []):
+            if block.get("type", 0) != 0:
+                continue
+            for line in block.get("lines", []):
+                for raw_span in line.get("spans", []):
+                    chars = raw_span.get("chars") or []
+                    text_val = raw_span.get("text", "")
+                    if not text_val and chars:
+                        text_val = "".join(str(c.get("c", "")) for c in chars)
+                    if not text_val:
+                        continue
+                    raw_bbox = raw_span.get("bbox")
+                    if (not raw_bbox or len(raw_bbox) < 4) and chars:
+                        cb = [c.get("bbox", (0.0, 0.0, 0.0, 0.0)) for c in chars if c.get("bbox")]
+                        if cb:
+                            raw_bbox = (
+                                min( float(b[0]) for b in cb ),
+                                min( float(b[1]) for b in cb ),
+                                max( float(b[2]) for b in cb ),
+                                max( float(b[3]) for b in cb ),
+                            )
+                    raw_bbox = raw_bbox or (0.0, 0.0, 0.0, 0.0)
+                    sp_obj = PDFLoader._build_span_from_raw_fields(
+                        page_number=page_number,
+                        text_val=text_val,
+                        raw_bbox=raw_bbox,
+                        raw_span=raw_span,
+                    )
+                    raw_entries.append((sp_obj, chars, raw_span))
+
+        if not raw_entries:
+            return []
+
+        all_spans = [entry[0] for entry in raw_entries]
+        final_spans: List[RichTextSpan] = []
+
+        for sp, chars, raw_span in raw_entries:
+            if not chars or len(chars) < 2:
+                final_spans.append(sp)
+                continue
+
+            sp_mid_y = (sp.bbox.y0 + sp.bbox.y1) / 2.0
+            enclosed_others = [
+                other
+                for other in all_spans
+                if other is not sp
+                and other.text.strip()
+                and abs(sp_mid_y - ((other.bbox.y0 + other.bbox.y1) / 2.0)) <= 6.0
+                and other.bbox.x0 > sp.bbox.x0 + 1.0
+                and other.bbox.x1 < sp.bbox.x1 - 1.0
+                and other.bbox.width < (sp.bbox.width - 2.0)
+            ]
+            if not enclosed_others:
+                final_spans.append(sp)
+                continue
+
+            enclosed_others.sort(key=lambda o: o.bbox.x0)
+            slices = PDFLoader._split_span_chars_around_enclosed_spans(
+                page_number=page_number,
+                parent_span=sp,
+                chars=chars,
+                raw_span=raw_span,
+                enclosed_others=enclosed_others,
+            )
+            final_spans.extend(slices)
+
+        return final_spans
+
+    @staticmethod
+    def _split_span_chars_around_enclosed_spans(
+        page_number: int,
+        parent_span: RichTextSpan,
+        chars: List[Dict[str, Any]],
+        raw_span: Dict[str, Any],
+        enclosed_others: List[RichTextSpan],
+    ) -> List[RichTextSpan]:
+        """
+        Split `chars` of `parent_span` at whitespace (`c["c"] == " "`) or horizontal gap (`>= 2.5pt`)
+        boundaries surrounding each enclosed span in `enclosed_others`.
+        """
+        remaining_chars = list(chars)
+        emitted_slices: List[RichTextSpan] = []
+        prepend_space_to_next = False
+        last_enclosed_x0: Optional[float] = None
+
+        for other in enclosed_others:
+            if not remaining_chars:
+                break
+            ox0, ox1 = other.bbox.x0, other.bbox.x1
+            omid = (ox0 + ox1) / 2.0
+
+            # Identify candidate split points (whitespace runs or gaps >= 2.5pt between non-space chars)
+            non_space_indices = [
+                idx
+                for idx, ch in enumerate(remaining_chars)
+                if str(ch.get("c", "")).strip() != ""
+            ]
+            if len(non_space_indices) < 2:
+                break
+
+            best_split: Optional[Tuple[int, int]] = None  # (left_last_nonspace_idx, right_first_nonspace_idx)
+            best_dist = float("inf")
+
+            for k in range(len(non_space_indices) - 1):
+                i_left = non_space_indices[k]
+                i_right = non_space_indices[k + 1]
+                b_left = remaining_chars[i_left].get("bbox", (0.0, 0.0, 0.0, 0.0))
+                b_right = remaining_chars[i_right].get("bbox", (0.0, 0.0, 0.0, 0.0))
+                lx1 = float(b_left[2])
+                rx0 = float(b_right[0])
+                l_mid = (float(b_left[0]) + lx1) / 2.0
+                r_mid = (rx0 + float(b_right[2])) / 2.0
+
+                has_space_char = (i_right - i_left) > 1 or any(
+                    str(remaining_chars[m].get("c", "")).isspace()
+                    for m in range(i_left + 1, i_right)
+                )
+                char_gap = rx0 - lx1
+                if not has_space_char and char_gap < 2.5:
+                    continue
+
+                # Check if this whitespace boundary surrounds or sits nearest to `[ox0, ox1]`
+                if l_mid <= omid + 2.0 and r_mid >= ox0 - 2.0:
+                    boundary_mid = (lx1 + rx0) / 2.0
+                    dist = abs(boundary_mid - omid)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_split = (i_left, i_right)
+
+            if best_split is None:
+                continue
+
+            i_left, i_right = best_split
+            left_chars = remaining_chars[: i_left + 1]
+            right_chars = remaining_chars[i_right:]
+
+            left_txt = "".join(str(c.get("c", "")) for c in left_chars).strip()
+            if left_txt:
+                if prepend_space_to_next and not left_txt[0] in (",", ".", "?", "!", ":", ";", ")", "]", "।"):
+                    left_txt = " " + left_txt
+                if not left_txt.endswith(("(", "[")):
+                    left_txt = left_txt + " "
+                l_bboxes = [c.get("bbox") for c in left_chars if c.get("bbox")]
+                lx0 = min(float(b[0]) for b in l_bboxes) if l_bboxes else parent_span.bbox.x0
+                if last_enclosed_x0 is not None:
+                    lx0 = max(lx0, last_enclosed_x0 + 0.05)
+                ly0 = min(float(b[1]) for b in l_bboxes) if l_bboxes else parent_span.bbox.y0
+                lx1 = max(float(b[2]) for b in l_bboxes) if l_bboxes else ox0 - 0.1
+                lx1 = min(lx1, ox0 - 0.05) if ox0 > lx0 + 0.1 else lx1
+                ly1 = max(float(b[3]) for b in l_bboxes) if l_bboxes else parent_span.bbox.y1
+                emitted_slices.append(
+                    PDFLoader._build_span_from_raw_fields(
+                        page_number=page_number,
+                        text_val=left_txt,
+                        raw_bbox=(lx0, ly0, max(lx0 + 0.5, lx1), ly1),
+                        raw_span=raw_span,
+                    )
+                )
+
+            remaining_chars = right_chars
+            prepend_space_to_next = True
+            last_enclosed_x0 = ox0
+
+        if not emitted_slices:
+            return [parent_span]
+
+        if remaining_chars:
+            rem_txt = "".join(str(c.get("c", "")) for c in remaining_chars).strip()
+            if rem_txt:
+                if prepend_space_to_next and rem_txt[0] not in (",", ".", "?", "!", ":", ";", ")", "]", "।"):
+                    rem_txt = " " + rem_txt
+                r_bboxes = [c.get("bbox") for c in remaining_chars if c.get("bbox")]
+                rx0 = min(float(b[0]) for b in r_bboxes) if r_bboxes else parent_span.bbox.x0
+                if last_enclosed_x0 is not None:
+                    rx0 = max(rx0, last_enclosed_x0 + 0.05)
+                ry0 = min(float(b[1]) for b in r_bboxes) if r_bboxes else parent_span.bbox.y0
+                rx1 = max(float(b[2]) for b in r_bboxes) if r_bboxes else parent_span.bbox.x1
+                ry1 = max(float(b[3]) for b in r_bboxes) if r_bboxes else parent_span.bbox.y1
+                emitted_slices.append(
+                    PDFLoader._build_span_from_raw_fields(
+                        page_number=page_number,
+                        text_val=rem_txt,
+                        raw_bbox=(rx0, ry0, max(rx0 + 0.5, rx1), ry1),
+                        raw_span=raw_span,
+                    )
+                )
+
+        return emitted_slices
+

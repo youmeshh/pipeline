@@ -46,13 +46,15 @@ class TextExtractor:
         self.line_y_tolerance = line_y_tolerance
 
     def sort_and_group_spans_into_lines(
-        self, spans: List[RichTextSpan]
+        self,
+        spans: List[RichTextSpan],
+        fraction_bars: Optional[List[BoundingBox]] = None,
     ) -> List[ReconstructedLine]:
         """
         Group spans by baseline vertical proximity (`line_y_tolerance`) and sort
-        left-to-right (`x0`), merging superscripts/subscripts onto their parent line.
-        Also clusters spans with slight vertical jitter (`|y0 - y0| <= 3.5pt`) on the
-        same row so `(B)` at `y=141.0` and `(A)` at `y=141.3` sort left-to-right (`A` before `B`).
+        left-to-right (`x0`), merging true superscripts/subscripts onto their parent line
+        while enforcing a strict Fraction-Bar Barrier so 3-tier mixed fractions (e.g. Q67
+        `11 2/3` or Q64 `14 3/5`) are never crushed into `'1123 days'`.
         """
         if not spans:
             return []
@@ -63,40 +65,148 @@ class TextExtractor:
         if not valid_spans:
             return []
 
-        # Separate normal baseline spans from detached KaTeX / superscripts so we can
-        # establish clean row clusters first, then bind superscripts/KaTeX to their parent row.
+        bars = fraction_bars or []
+        non_empty_sizes = sorted(
+            s.font_size for s in valid_spans if s.text.strip() and s.font_size > 0
+        )
+        baseline_size = (
+            non_empty_sizes[len(non_empty_sizes) // 2] if non_empty_sizes else 10.0
+        )
+
         sorted_by_y = sorted(
             valid_spans,
             key=lambda s: (s.bbox.page_number, s.bbox.y0, s.bbox.x0),
         )
 
+        def _separated_by_or_tied_to_fraction_bar(
+            sp_a: RichTextSpan, cluster_spans: List[RichTextSpan]
+        ) -> bool:
+            if not bars:
+                return False
+            a_mid_x = (sp_a.bbox.x0 + sp_a.bbox.x1) / 2.0
+            a_mid_y = (sp_a.bbox.y0 + sp_a.bbox.y1) / 2.0
+            page_bars = [b for b in bars if b.page_number == sp_a.bbox.page_number]
+            if not page_bars:
+                return False
+
+            # Check if sp_a sits directly above or below a horizontal fraction bar
+            a_over_bar: Optional[BoundingBox] = None
+            for bar in page_bars:
+                if (bar.x0 - 3.0) <= a_mid_x <= (bar.x1 + 3.0):
+                    bar_mid_y = (bar.y0 + bar.y1) / 2.0
+                    if abs(a_mid_y - bar_mid_y) <= 13.5:
+                        a_over_bar = bar
+                        break
+
+            for c in cluster_spans:
+                c_mid_x = (c.bbox.x0 + c.bbox.x1) / 2.0
+                c_mid_y = (c.bbox.y0 + c.bbox.y1) / 2.0
+                upper_y = min(a_mid_y, c_mid_y)
+                lower_y = max(a_mid_y, c_mid_y)
+                for bar in page_bars:
+                    bar_mid_y = (bar.y0 + bar.y1) / 2.0
+                    x_overlaps = (
+                        (bar.x0 - 3.0) <= a_mid_x <= (bar.x1 + 3.0)
+                        or (bar.x0 - 3.0) <= c_mid_x <= (bar.x1 + 3.0)
+                    )
+                    if x_overlaps and (upper_y - 0.5) <= bar_mid_y <= (lower_y + 0.5):
+                        if abs(a_mid_y - c_mid_y) >= 1.5:
+                            return True
+                # Also prevent merging a fraction numerator/denominator into a whole-number baseline row
+                if a_over_bar is not None and abs(sp_a.bbox.y0 - c.bbox.y0) > 2.2:
+                    return True
+                for bar in page_bars:
+                    if (bar.x0 - 3.0) <= c_mid_x <= (bar.x1 + 3.0):
+                        bar_mid_y = (bar.y0 + bar.y1) / 2.0
+                        if abs(c_mid_y - bar_mid_y) <= 13.5 and abs(sp_a.bbox.y0 - c.bbox.y0) > 2.2:
+                            return True
+            return False
+
         row_clusters: List[List[RichTextSpan]] = []
         for sp in sorted_by_y:
             mid_y = (sp.bbox.y0 + sp.bbox.y1) / 2.0
-            is_katex = any(
-                kw in sp.font_name.lower()
-                for kw in ("katex", "cmmi", "cmsy", "cmex", "math")
-            )
-            tol = self.line_y_tolerance * (
-                2.4 if (sp.is_superscript or sp.is_subscript or is_katex) else 1.0
+            is_true_script = bool(
+                sp.is_superscript
+                or sp.is_subscript
+                or (0 < sp.font_size <= baseline_size * 0.82)
             )
 
             placed = False
-            for cluster in reversed(row_clusters[-6:]):
+            for cluster in reversed(row_clusters[-8:]):
                 if cluster[0].bbox.page_number != sp.bbox.page_number:
                     continue
+                if _separated_by_or_tied_to_fraction_bar(sp, cluster):
+                    continue
+
                 cluster_y0 = sum(c.bbox.y0 for c in cluster) / len(cluster)
-                cluster_mid_y = sum((c.bbox.y0 + c.bbox.y1) / 2.0 for c in cluster) / len(cluster)
+                cluster_mid_y = (
+                    sum((c.bbox.y0 + c.bbox.y1) / 2.0 for c in cluster) / len(cluster)
+                )
+
+                # Tight baseline match for full-size spans (never use 2.4x blanket KaTeX tolerance!)
                 if (
                     abs(sp.bbox.y0 - cluster_y0) <= self.line_y_tolerance
-                    or abs(mid_y - cluster_mid_y) <= tol
+                    or abs(mid_y - cluster_mid_y) <= min(4.2, self.line_y_tolerance * 1.2)
                 ):
                     cluster.append(sp)
                     placed = True
                     break
 
+                # Restricted 2.2x vertical attachment ONLY for true superscript/subscript spans
+                # horizontally adjacent to an existing span in the cluster
+                if is_true_script and abs(mid_y - cluster_mid_y) <= (self.line_y_tolerance * 2.2):
+                    has_adjacent_neighbor = any(
+                        abs(sp.bbox.x0 - nb.bbox.x1) <= 6.0
+                        or (sp.bbox.x0 <= nb.bbox.x1 + 2.0 and sp.bbox.x1 >= nb.bbox.x0 - 2.0)
+                        for nb in cluster
+                    )
+                    if has_adjacent_neighbor:
+                        cluster.append(sp)
+                        placed = True
+                        break
+
             if not placed:
                 row_clusters.append([sp])
+
+        # Second pass: attach any true superscript that sat slightly above its parent baseline span
+        # (and was therefore visited before the baseline span in sorted_by_y)
+        if len(row_clusters) >= 2:
+            merged_clusters: List[List[RichTextSpan]] = []
+            skip_indices = set()
+            for i, cl in enumerate(row_clusters):
+                if i in skip_indices:
+                    continue
+                if (
+                    len(cl) == 1
+                    and (
+                        cl[0].is_superscript
+                        or cl[0].is_subscript
+                        or (0 < cl[0].font_size <= baseline_size * 0.82)
+                    )
+                ):
+                    sp_script = cl[0]
+                    script_mid_y = (sp_script.bbox.y0 + sp_script.bbox.y1) / 2.0
+                    attached = False
+                    for j in range(i + 1, min(len(row_clusters), i + 4)):
+                        target_cl = row_clusters[j]
+                        if target_cl[0].bbox.page_number != sp_script.bbox.page_number:
+                            continue
+                        if _separated_by_or_tied_to_fraction_bar(sp_script, target_cl):
+                            continue
+                        t_mid_y = sum((c.bbox.y0 + c.bbox.y1) / 2.0 for c in target_cl) / len(target_cl)
+                        if abs(script_mid_y - t_mid_y) <= (self.line_y_tolerance * 2.2):
+                            if any(
+                                abs(sp_script.bbox.x0 - nb.bbox.x1) <= 6.0
+                                or (sp_script.bbox.x0 <= nb.bbox.x1 + 2.0 and sp_script.bbox.x1 >= nb.bbox.x0 - 2.0)
+                                for nb in target_cl
+                            ):
+                                target_cl.append(sp_script)
+                                attached = True
+                                break
+                    if attached:
+                        continue
+                merged_clusters.append(cl)
+            row_clusters = merged_clusters
 
         lines: List[ReconstructedLine] = [
             self._build_line_from_group(cluster) for cluster in row_clusters if cluster
@@ -142,16 +252,35 @@ class TextExtractor:
         ordered = sorted(group, key=lambda s: s.bbox.x0)
         parts: List[str] = []
         prev_x1: Optional[float] = None
+        prev_text: str = ""
 
         for sp in ordered:
             chunk = sp.text
+            if not chunk:
+                continue
+            needs_space = False
             if prev_x1 is not None and (sp.bbox.x0 - prev_x1) > 2.0:
-                if parts and not parts[-1].endswith(" ") and not chunk.startswith(" "):
-                    parts.append(" ")
-            parts.append(chunk)
-            prev_x1 = sp.bbox.x1
+                needs_space = True
+            elif prev_text and chunk:
+                # Script boundary between Devanagari word and inline Latin/KaTeX variable
+                p_last = prev_text.rstrip()[-1:] if prev_text.rstrip() else ""
+                c_first = chunk.lstrip()[:1] if chunk.lstrip() else ""
+                if p_last and c_first:
+                    if (
+                        (DEVANAGARI_CHAR_RE.match(p_last) and LATIN_CHAR_RE.match(c_first))
+                        or (LATIN_CHAR_RE.match(p_last) and DEVANAGARI_CHAR_RE.match(c_first))
+                    ):
+                        # Only insert space if not already separated by space
+                        if not prev_text.endswith(" ") and not chunk.startswith(" "):
+                            needs_space = True
 
-        joined = "".join(parts).strip()
+            if needs_space and parts and not parts[-1].endswith(" ") and not chunk.startswith(" "):
+                parts.append(" ")
+            parts.append(chunk)
+            prev_x1 = max(prev_x1, sp.bbox.x1) if prev_x1 is not None else sp.bbox.x1
+            prev_text = chunk
+
+        joined = re.sub(r" {2,}", " ", "".join(parts)).strip()
         page_num = ordered[0].bbox.page_number
         bbox = BoundingBox(
             page_number=page_num,

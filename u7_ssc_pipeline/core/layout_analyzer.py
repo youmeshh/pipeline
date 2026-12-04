@@ -234,6 +234,229 @@ class LayoutAnalyzer:
 
         return True
 
+    @staticmethod
+    def _is_pure_math_overhang_line(line: ReconstructedLine) -> bool:
+        """
+        Return True if `line` is a pure KaTeX/math expression line (no option markers,
+        no `Correct Ans`, no Devanagari, and no English prose words).
+        """
+        txt = line.text.strip()
+        if not txt:
+            return False
+        if re.search(r"\bCorrect\s*Ans", txt, re.IGNORECASE):
+            return False
+        if re.search(
+            r"(?:^|\s)(?:\(\s*[A-Fa-f1-6]\s*\)|[A-Fa-f1-6][\.\)])(?=\s|$)", txt
+        ):
+            return False
+        if re.search(r"[\u0900-\u097F]", txt):
+            return False
+
+        # Reject multi-letter English prose words (allowing standard trig/math tokens)
+        words = re.findall(r"[A-Za-z]{3,}", txt)
+        allowed_math_words = {
+            "sin",
+            "cos",
+            "tan",
+            "cot",
+            "sec",
+            "csc",
+            "cosec",
+            "log",
+        }
+        if any(w.lower() not in allowed_math_words for w in words):
+            return False
+
+        if not line.spans:
+            return bool(re.search(r"[\d\+\-\−\×\÷\=\(\)\[\]²³⁴√]", txt))
+
+        has_katex_or_script = False
+        for sp in line.spans:
+            s_txt = sp.text.strip()
+            if not s_txt:
+                continue
+            is_katex = any(
+                kw in sp.font_name.lower()
+                for kw in ("katex", "cmmi", "cmsy", "cmex", "math")
+            )
+            if is_katex or sp.is_superscript or sp.is_subscript:
+                has_katex_or_script = True
+            elif not re.match(
+                r"^[\d\s\.\,\+\-\−\×\÷\=\(\)\[\]\{\}\/\^\√²³⁴⁵⁶⁷⁸⁹⁰¹a-zA-Z\u200b\:\?]+$",
+                s_txt,
+            ):
+                return False
+
+        return has_katex_or_script
+
+    @staticmethod
+    def _find_prev_block_options_or_ans_y1(
+        lines: List[ReconstructedLine],
+    ) -> Optional[float]:
+        """
+        Return the maximum `y1` among option lines (`(A)..(F)`) or `Correct Ans` lines
+        in `lines`. Returns `None` if `prev_block` has not entered options or `Correct Ans`.
+        """
+        opt_or_ans_y1: Optional[float] = None
+        in_options = False
+        for ln in lines:
+            t = ln.text.strip()
+            if not t:
+                continue
+            is_opt_or_ans = bool(
+                re.search(r"\bCorrect\s*Ans", t, re.IGNORECASE)
+                or re.search(
+                    r"(?:^|\s)(?:\(\s*[A-Fa-f1-4]\s*\)|[A-Fa-f1-4][\.\)])(?=\s|$)",
+                    t,
+                )
+                or "✓" in t
+                or "✔" in t
+            )
+            if is_opt_or_ans:
+                in_options = True
+                opt_or_ans_y1 = (
+                    max(opt_or_ans_y1, ln.bbox.y1)
+                    if opt_or_ans_y1 is not None
+                    else ln.bbox.y1
+                )
+            elif in_options:
+                # If a non-math continuation line is part of an option, update opt_or_ans_y1
+                if not LayoutAnalyzer._is_pure_math_overhang_line(ln):
+                    opt_or_ans_y1 = (
+                        max(opt_or_ans_y1, ln.bbox.y1)
+                        if opt_or_ans_y1 is not None
+                        else ln.bbox.y1
+                    )
+        return opt_or_ans_y1
+
+    def _extract_guarded_pre_anchor_overhang_lines(
+        self,
+        prev_block: PageRegionBlock,
+        anchor_line: ReconstructedLine,
+        page_bars: List[BoundingBox],
+    ) -> List[ReconstructedLine]:
+        """
+        Context-Guarded Pre-Anchor Overhang Attachment (`ADR-003`, Conditions #1 & #2):
+        Inspect trailing lines of `prev_block.lines` in reverse when opening a new
+        `QUESTION_BLOCK` at `anchor_line`. Move a trailing line `cand` from `prev_block`
+        to the new question block ONLY IF ALL 4 architectural guards pass:
+        1. Same page and `cand.bbox.y0 < anchor_line.bbox.y1`.
+        2. `prev_block` already entered/completed options or `Correct Ans` strictly above `cand`,
+           and `cand` is a pure KaTeX/math line (`_is_pure_math_overhang_line`).
+        3. Horizontal & Reading-Order Guard (Condition #1):
+           `cand.bbox.x0` sits in the stem equation column to the right of the question number
+           prefix (`cand.bbox.x0 >= anchor_line.bbox.x1 - 2.0` or overlapping the anchor line's
+           equation/fraction slot `[max(50.0, anchor_line.bbox.x0 + 18.0), anchor_line.bbox.x1 + 180.0]`)
+           AND `cand.bbox.y0 >= prev_opt_or_ans_y1 - 0.5`.
+        4. Direct Overlap + Bounded Transitive Stopper (Condition #2):
+           - Direct overlap seed: `cand.bbox.y1 >= anchor_line.bbox.y0 - 1.5` OR touches a page
+             fraction `'re'` bar intersecting `[anchor_line.bbox.y0 - 4.0, anchor_line.bbox.y1]`.
+           - Upward transitive link (e.g. Q262 superscript `'2'` above `[(2.7)...]`): ONLY if
+             horizontally overlapping the captured seed `[seed.x0 - 4.0, seed.x1 + 4.0]`,
+             vertical gap `seed.y0 - cand.y1 <= 3.0pt`, AND clear separation below previous
+             question's option/answer row (`cand.y0 - prev_opt_or_ans_y1 >= 3.0pt`).
+        """
+        if (
+            prev_block.region_type != "QUESTION_BLOCK"
+            or len(prev_block.lines) < 2
+        ):
+            return []
+
+        moved_reversed: List[ReconstructedLine] = []
+        seed_box: Optional[BoundingBox] = None
+
+        # Identify fraction bars on this page that intersect the anchor line vertical band
+        anchor_bars = [
+            b
+            for b in page_bars
+            if b.page_number == anchor_line.page_number
+            and b.y1 >= (anchor_line.bbox.y0 - 4.0)
+            and b.y0 <= (anchor_line.bbox.y1 + 2.0)
+        ]
+
+        while len(prev_block.lines) >= 2:
+            cand = prev_block.lines[-1]
+            remaining_prefix = prev_block.lines[:-1]
+
+            # Guard 1: Same page and above anchor_line.y1
+            if (
+                cand.page_number != anchor_line.page_number
+                or cand.bbox.y0 >= anchor_line.bbox.y1
+            ):
+                break
+
+            # Guard 2: prev_block must have entered options/Correct Ans strictly above cand,
+            # and cand must be pure KaTeX/math
+            prev_opt_or_ans_y1 = self._find_prev_block_options_or_ans_y1(
+                remaining_prefix
+            )
+            if prev_opt_or_ans_y1 is None:
+                break
+            if not self._is_pure_math_overhang_line(cand):
+                break
+
+            # Guard 3: Horizontal & Reading-Order Guard (Condition #1)
+            if cand.bbox.y0 < (prev_opt_or_ans_y1 - 0.5):
+                break
+
+            min_eq_x0 = max(48.0, anchor_line.bbox.x0 + 16.0)
+            touches_anchor_bar = any(
+                not (cand.bbox.x1 < (b.x0 - 4.0) or cand.bbox.x0 > (b.x1 + 4.0))
+                and cand.bbox.y1 >= (b.y0 - 6.0)
+                for b in anchor_bars
+            )
+            horiz_ok = (
+                cand.bbox.x0 >= min_eq_x0
+                and (
+                    (
+                        cand.bbox.x0 >= (anchor_line.bbox.x1 - 2.0)
+                        and cand.bbox.x0 <= (anchor_line.bbox.x1 + 220.0)
+                    )
+                    or touches_anchor_bar
+                    or (
+                        cand.bbox.x0 <= (anchor_line.bbox.x1 + 120.0)
+                        and cand.bbox.x1 >= (min_eq_x0 + 4.0)
+                    )
+                )
+            )
+            if not horiz_ok:
+                break
+
+            # Guard 4: Direct Overlap Seed vs Bounded Transitive Link (Condition #2)
+            if seed_box is None:
+                direct_overlap = (
+                    cand.bbox.y1 >= (anchor_line.bbox.y0 - 1.5)
+                    or touches_anchor_bar
+                )
+                if not direct_overlap:
+                    break
+                seed_box = cand.bbox
+                moved_reversed.append(prev_block.lines.pop())
+            else:
+                vert_gap = seed_box.y0 - cand.bbox.y1
+                sep_from_prev_opts = cand.bbox.y0 - prev_opt_or_ans_y1
+                horiz_overlaps_seed = not (
+                    cand.bbox.x1 < (seed_box.x0 - 4.0)
+                    or cand.bbox.x0 > (seed_box.x1 + 4.0)
+                )
+                if (
+                    horiz_overlaps_seed
+                    and -1.5 <= vert_gap <= 3.0
+                    and sep_from_prev_opts >= 3.0
+                ):
+                    seed_box = BoundingBox(
+                        page_number=seed_box.page_number,
+                        x0=min(seed_box.x0, cand.bbox.x0),
+                        y0=min(seed_box.y0, cand.bbox.y0),
+                        x1=max(seed_box.x1, cand.bbox.x1),
+                        y1=max(seed_box.y1, cand.bbox.y1),
+                    )
+                    moved_reversed.append(prev_block.lines.pop())
+                else:
+                    break
+
+        return list(reversed(moved_reversed))
+
     def segment_lines_into_blocks(
         self,
         lines: List[ReconstructedLine],
@@ -242,12 +465,16 @@ class LayoutAnalyzer:
             "General Intelligence and Reasoning",
             LanguageMode.BILINGUAL_EN_HI,
         ),
+        page_fraction_bars: Optional[dict[int, List[BoundingBox]]] = None,
+        page_radical_boxes: Optional[dict[int, List[BoundingBox]]] = None,
     ) -> List[PageRegionBlock]:
         """
         Partition ordered lines into `PageRegionBlock` objects representing section headers,
         reading comprehension passages, and self-contained question+option territories.
         Maintains both `original_question_number` (from source label) and `question_number`
-        (normalized 1..N CBT sequence).
+        (normalized 1..N CBT sequence), and performs Context-Guarded Pre-Anchor Overhang
+        Attachment (`ADR-003`) so overhanging math numerators of `Q(N+1)` never bleed into
+        Option D of `Q(N)`.
         """
         # Filter out page headers, footers, range banners, and watermarks first
         filtered_lines = [ln for ln in lines if not self.is_page_chrome_line(ln)]
@@ -269,6 +496,7 @@ class LayoutAnalyzer:
         current_block: Optional[PageRegionBlock] = None
         normalized_cbt_counter = 0
         last_orig_num: Optional[int] = None
+        fb_map = page_fraction_bars or {}
 
         for line in filtered_lines:
             txt = line.text.strip()
@@ -341,14 +569,23 @@ class LayoutAnalyzer:
                     elif 276 <= parsed_orig_num <= 300:
                         active_sec = ("SEC_4_ENGLISH", "English Comprehension", LanguageMode.ENGLISH_ONLY)
 
+                moved_overhang_lines: List[ReconstructedLine] = []
                 if current_block is not None:
+                    moved_overhang_lines = self._extract_guarded_pre_anchor_overhang_lines(
+                        prev_block=current_block,
+                        anchor_line=line,
+                        page_bars=fb_map.get(line.page_number, []),
+                    )
                     blocks.append(self._finalize_block_bbox(current_block))
 
+                # Place anchor_line first (so QuestionParser strips the leading question number
+                # from lines[0]) followed immediately by any guarded pre-anchor overhang lines
+                initial_q_lines = [line] + moved_overhang_lines
                 current_block = PageRegionBlock(
                     region_type="QUESTION_BLOCK",
                     page_number=line.page_number,
                     bbox=line.bbox,
-                    lines=[line],
+                    lines=initial_q_lines,
                     section_id=active_sec[0],
                     section_name=active_sec[1],
                     language_mode=active_sec[2],

@@ -113,12 +113,13 @@ class U7CBTFormatter:
             question.section_id, question.section_name, is_en_only
         )
 
-        # Determine primary question diagram imageUrl if a question-level DiagramAsset exists
-        question_image_url: Optional[str] = None
-        for asset in question.diagram_assets:
-            if asset.target_role == "question" and asset.file_path:
-                question_image_url = asset.file_path
-                break
+        # Determine primary question diagram/math imageUrl if `question.image_url` or a question-level DiagramAsset exists
+        question_image_url: Optional[str] = question.image_url
+        if not question_image_url:
+            for asset in question.diagram_assets:
+                if asset.target_role == "question" and asset.file_path:
+                    question_image_url = asset.file_path
+                    break
 
         formatted_options: List[Dict[str, Any]] = []
         correct_count = 0

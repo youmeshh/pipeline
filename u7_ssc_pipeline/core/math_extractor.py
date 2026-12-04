@@ -16,9 +16,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from models.extracted_question import RichTextSpan
+from core.pdf_loader import PDFLoader
+from models.extracted_question import BoundingBox, RichTextSpan
 
 SUPERSCRIPT_MAP = str.maketrans(
     {
@@ -67,6 +68,7 @@ SUBSCRIPT_MAP = str.maketrans(
 
 # Private Use Area (PUA) or broken glyph codes commonly emitted by detached KaTeX/math fonts
 PUA_CHAR_RE = re.compile(r"[\uE000-\uF8FF\uFFFD]")
+ZERO_WIDTH_ARTIFACT_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
 
 # Explicit LaTeX pattern conversion into clean Unicode
 LATEX_FRAC_RE = re.compile(r"\\frac\s*\{\s*([^{}]+?)\s*\}\s*\{\s*([^{}]+?)\s*\}")
@@ -138,10 +140,24 @@ MATH_DETECTION_RE = re.compile(
 
 # Detects missing detached KaTeX expression holes (e.g. "loss of \n .", "value of \n is:", "Simplify:\n .")
 EMPTY_MATH_HOLE_RE = re.compile(
-    r"(?:\b(?:loss|gain|profit|value|equal|ratio|rate|simplify|evaluate|find|if)\s*(?:of|to|:)?\s*\n\s*(?:is\b|are\b|[\.\?:,]))|"
-    r"(?:\b(?:of|by|at|is)\s{2,}[\.\?\:])",
+    r"(?:\b(?:loss|gain|profit|value|values|equal|ratio|rate|simplify|evaluate|find|if)\s*(?:of|to|:)?\s*\n\s*(?:is\b|are\b|[\.\?:,]))|"
+    r"(?:\b(?:of|by|at|is)\s{2,}[\.\?\:])|"
+    r"(?:\bvalues?\s+of\s*\?)|"
+    r"(?:\bradius\s*,)|"
+    r"(?:\bcent(?:er|re)s\s+is\s*\.)|"
+    r"(?:\bTake\s+\d*\s*=)",
     re.IGNORECASE,
 )
+
+# Detects displaced single-letter Latin variables attached to or trailing Devanagari clause words
+# e.g. Q74: 'तो के संभावित मान क्या हैंk ?' or 'हैं k ?'
+# e.g. Q75: 'त्रिज्या हैr ,' or 'है r ,' or 'बीचd की दूरी'
+DISPLACED_HI_VARIABLE_PATTERNS = [
+    re.compile(r"हैं\s*[a-zA-Z]\s*\?"),
+    re.compile(r"है\s*[a-zA-Z]\s*[,।\?]"),
+    re.compile(r"बीच[a-zA-Z]\s+की"),
+    re.compile(r"[\u0900-\u097F][a-zA-Z](?=\s|[,।\?\.\:\;\)]|$)"),
+]
 
 
 @dataclass
@@ -163,6 +179,135 @@ class MathExtractor:
     radical bars) and normalizes mathematical expressions into strict Unicode without
     ever simplifying or altering mathematical semantics.
     """
+
+    @staticmethod
+    def strip_zero_width_artifacts(text: str) -> str:
+        """Remove zero-width space (\\u200b) and related invisible KaTeX artifacts."""
+        if not text:
+            return ""
+        return ZERO_WIDTH_ARTIFACT_RE.sub("", text)
+
+    @staticmethod
+    def detect_math_or_variable_corruption(text: str) -> List[str]:
+        """
+        Inspect extracted text (EN or HI) for P0 mathematical or inline-variable corruption:
+        - Residual zero-width space `\\u200b`
+        - Empty detached-KaTeX math holes (`EMPTY_MATH_HOLE_RE`)
+        - Displaced single-letter variables next to Devanagari/English sentence punctuation
+          (e.g. `हैंk ?`, `हैr ,`, `बीचd की`, `values of ?`, `radius ,`, `centers is .`, `Take =`).
+        """
+        if not text:
+            return []
+        issues: List[str] = []
+        if "\u200b" in text or ZERO_WIDTH_ARTIFACT_RE.search(text):
+            issues.append("Zero-width math artifact (\\u200b) present in text.")
+        if EMPTY_MATH_HOLE_RE.search(text):
+            issues.append("Empty detached-KaTeX expression hole or missing math operand detected.")
+        for pat in DISPLACED_HI_VARIABLE_PATTERNS:
+            m = pat.search(text)
+            if m:
+                issues.append(
+                    f"Displaced inline variable next to Devanagari boundary ('{m.group(0)}')."
+                )
+                break
+        return issues
+
+    @staticmethod
+    def extract_vector_math_primitives(
+        page_number: int,
+        drawings: List[Dict[str, Any]],
+        page_width: float = 595.9,
+        page_height: float = 842.0,
+        exclude_boxes: Optional[List[BoundingBox]] = None,
+    ) -> Tuple[List[BoundingBox], List[BoundingBox]]:
+        """
+        Extract clipped vector mathematical primitives from `page.get_drawings()`:
+        - `radical_boxes`: Bezier `'c'` radical symbols (`5.0 <= clipped.height <= 45.0`,
+          excluding large geometry diagrams `clipped.width >= 80 and clipped.height >= 50`).
+          Never discards `'c'` paths when raw unclipped `rect.x1 > page_width` (`Q60`).
+        - `fraction_bar_boxes`: Horizontal `'re'` (or thin `'l'`) fraction bars
+          (`0.2 <= clipped.height <= 2.5` and `3.5 <= clipped.width < 180.0`).
+        Skips any drawing intersecting `exclude_boxes` (e.g. matrix/table grids).
+        """
+        radical_boxes: List[BoundingBox] = []
+        fraction_bar_boxes: List[BoundingBox] = []
+        ex_list = exclude_boxes or []
+
+        def _overlaps_excluded(box: BoundingBox, margin: float = 2.0) -> bool:
+            for ex in ex_list:
+                if ex.page_number != box.page_number:
+                    continue
+                if not (
+                    (box.x1 + margin) < ex.x0
+                    or (ex.x1 + margin) < box.x0
+                    or (box.y1 + margin) < ex.y0
+                    or (ex.y1 + margin) < box.y0
+                ):
+                    return True
+            return False
+
+        for d in drawings or []:
+            rect = d.get("rect")
+            if not rect or len(rect) < 4:
+                continue
+            raw_x0, raw_y0, raw_x1, raw_y1 = (
+                float(rect[0]),
+                float(rect[1]),
+                float(rect[2]),
+                float(rect[3]),
+            )
+            items = d.get("items") or []
+            ops = [
+                str(it[0])
+                for it in items
+                if isinstance(it, (tuple, list)) and len(it) >= 1
+            ]
+
+            # Handle thin horizontal 'l' line with 0 raw height
+            if "l" in ops and "re" not in ops and abs(raw_y1 - raw_y0) < 0.2:
+                raw_y1 = raw_y0 + 0.6
+
+            clipped = PDFLoader.clip_bbox_to_page(
+                (raw_x0, raw_y0, raw_x1, raw_y1),
+                page_width=page_width,
+                page_height=page_height,
+                page_number=page_number,
+            )
+            if clipped is None:
+                continue
+            if _overlaps_excluded(clipped):
+                continue
+
+            # 1. Check for Bezier 'c' radical symbol
+            if "c" in ops:
+                if clipped.width >= 80.0 and clipped.height >= 50.0:
+                    continue
+                if 5.0 <= clipped.height <= 45.0:
+                    # If raw_x1 overflowed page_width (e.g. Q60 raw_x1 ~ 3623..4220pt > 595.9pt),
+                    # bound effective x1 to the local radical glyph width so it stays anchored
+                    # to its owning expression/column without spilling across the page.
+                    eff_x1 = clipped.x1
+                    if raw_x1 > page_width:
+                        eff_x1 = min(
+                            clipped.x1,
+                            clipped.x0 + max(18.0, clipped.height * 2.5),
+                        )
+                    radical_boxes.append(
+                        BoundingBox(
+                            page_number=page_number,
+                            x0=clipped.x0,
+                            y0=clipped.y0,
+                            x1=max(clipped.x0 + 4.0, eff_x1),
+                            y1=clipped.y1,
+                        )
+                    )
+                    continue
+
+            # 2. Check for horizontal fraction bar ('re' or thin horizontal 'l')
+            if ("re" in ops or "l" in ops) and (0.2 <= clipped.height <= 2.5) and (3.5 <= clipped.width < 180.0):
+                fraction_bar_boxes.append(clipped)
+
+        return radical_boxes, fraction_bar_boxes
 
     @staticmethod
     def has_empty_math_hole(text: str) -> bool:
