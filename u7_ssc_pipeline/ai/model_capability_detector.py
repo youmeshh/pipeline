@@ -19,8 +19,8 @@ class ModelCapabilityReport:
     sdk_installed: bool = False
     api_key_configured: bool = False
     ai_enabled: bool = True
-    configured_model_id: str = "gemini-2.5-flash"
-    fallback_model_id: str = "gemini-2.5-pro"
+    configured_model_id: str = "gemini-3.8-flash"
+    fallback_model_id: str = "gemini-3.6-flash"
     verified_public_model: bool = True
     response_cache_enabled: bool = True
     supports_vision_input: bool = True
@@ -47,13 +47,16 @@ class ModelCapabilityDetector:
     )
 
     SUPPORTED_PUBLIC_MODEL_PREFIXES = (
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3-flash",
+        "gemini-3.1-pro",
         "gemini-2.5-flash",
         "gemini-2.5-pro",
         "gemini-2.0-flash",
         "gemini-1.5-pro",
         "gemini-1.5-flash",
-        "gemini-3-flash",
-        "gemini-3.1-pro",
     )
 
     def __init__(self, config: Optional[PipelineConfig] = None) -> None:

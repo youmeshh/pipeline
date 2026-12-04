@@ -25,6 +25,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+except ImportError:
+    pass
+
 DEFAULT_BASE_URL = "https://api.u7academy.com/api/v1"
 
 logger = logging.getLogger("u7_ssc_pipeline.uploader")

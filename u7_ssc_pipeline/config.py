@@ -87,10 +87,10 @@ class AIConfig:
         default_factory=lambda: os.environ.get("GEMINI_API_KEY") or None
     )
     model_id: str = field(
-        default_factory=lambda: os.environ.get("U7_GEMINI_MODEL", "gemini-2.5-flash")
+        default_factory=lambda: os.environ.get("U7_GEMINI_MODEL", "gemini-3.8-flash")
     )
     fallback_model_id: str = field(
-        default_factory=lambda: os.environ.get("U7_GEMINI_FALLBACK_MODEL", "gemini-2.0-flash")
+        default_factory=lambda: os.environ.get("U7_GEMINI_FALLBACK_MODEL", "gemini-3.6-flash")
     )
     enable_ai: bool = field(
         default_factory=lambda: _env_bool("U7_ENABLE_AI", True)
