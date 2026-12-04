@@ -454,19 +454,20 @@ class U7SSCPipeline:
                     col_right_bound = max(col_left + 18.0, col_right_bound)
 
                     # Check if a vector fraction bar or radical box falls strictly inside this option's column
+                    # Use tight +-4.5pt vertical window around [opt.bbox.y0, opt.bbox.y1] (Fix 5.1)
                     col_bars = [
                         b
                         for b in p_bars
                         if b.page_number == opt.bbox.page_number
                         and col_left <= ((b.x0 + b.x1) / 2.0) <= col_right_bound
-                        and (opt.bbox.y0 - 11.0) <= ((b.y0 + b.y1) / 2.0) <= (opt.bbox.y1 + 11.0)
+                        and (opt.bbox.y0 - 4.5) <= ((b.y0 + b.y1) / 2.0) <= (opt.bbox.y1 + 4.5)
                     ]
                     col_rads = [
                         r
                         for r in p_rads
                         if r.page_number == opt.bbox.page_number
                         and col_left <= r.x0 <= col_right_bound
-                        and (opt.bbox.y0 - 11.0) <= ((r.y0 + r.y1) / 2.0) <= (opt.bbox.y1 + 11.0)
+                        and (opt.bbox.y0 - 4.5) <= ((r.y0 + r.y1) / 2.0) <= (opt.bbox.y1 + 4.5)
                     ]
                     if col_bars:
                         opt.has_stacked_fraction = True
@@ -640,32 +641,74 @@ class U7SSCPipeline:
                     p_num, raw_page.get("text_dict", {})
                 )
 
-            # Filter candidate fraction bars: a true fraction bar either has a denominator/math span below it
-            # (`bar.y0 - 2.0 <= sp.y0 <= bar.y1 + 11.0`) or a KaTeX/\u200b/numeric span above and below it,
-            # whereas a prose underline sits below text with no denominator span immediately beneath it.
+            # Filter candidate fraction bars (Fix 5.1):
+            # Reject any `bar` that is a prose underline (a non-KaTeX span directly ON TOP of `bar`
+            # with >= 3 alphabetic letters not in `{sin, cos, tan, cot, sec, csc, cosec, log}`)
+            # UNLESS a genuine numeric/KaTeX denominator span sits directly below `bar`
+            # (`bar.y0 <= sp.bbox.y0 <= bar.y1 + 10.0` with digits/KaTeX/\u200b — NEVER option markers `(A)-(D)`).
+            allowed_math_words = {"sin", "cos", "tan", "cot", "sec", "csc", "cosec", "log"}
             p_bars: List[BoundingBox] = []
             for bar in raw_p_bars:
-                has_span_below = any(
-                    not (sp.bbox.x1 < bar.x0 - 3.0 or sp.bbox.x0 > bar.x1 + 3.0)
-                    and (bar.y0 - 1.5) <= sp.bbox.y0 <= (bar.y1 + 11.5)
-                    and (
-                        "\u200b" in sp.text
-                        or any(ch.isdigit() for ch in sp.text)
-                        or any(kw in sp.font_name.lower() for kw in ("katex", "cmmi", "cmsy", "cmex", "math"))
-                        or len(sp.text.strip()) <= 6
-                    )
-                    for sp in direct_spans
-                )
+                is_prose_underline = False
+                for sp in direct_spans:
+                    if sp.bbox.x1 < (bar.x0 - 2.0) or sp.bbox.x0 > (bar.x1 + 2.0):
+                        continue
+                    if (bar.y0 - 14.0) <= sp.bbox.y0 <= (bar.y1 + 0.5):
+                        is_katex_sp = any(
+                            kw in sp.font_name.lower()
+                            for kw in ("katex", "cmmi", "cmsy", "cmex", "math")
+                        )
+                        if not is_katex_sp:
+                            alpha_words = [
+                                w.lower()
+                                for w in __import__("re").findall(r"[A-Za-z]{3,}", sp.text)
+                            ]
+                            if any(w not in allowed_math_words for w in alpha_words):
+                                is_prose_underline = True
+                                break
+
+                has_genuine_denom_below = False
+                for sp in direct_spans:
+                    if sp.bbox.x1 < (bar.x0 - 3.0) or sp.bbox.x0 > (bar.x1 + 3.0):
+                        continue
+                    if (bar.y0 - 0.5) <= sp.bbox.y0 <= (bar.y1 + 10.0):
+                        st = sp.text.strip()
+                        if not st:
+                            continue
+                        # Never treat option marker tokens ('(', 'A', ')', '(A)', 'A.') as a math denominator!
+                        if st in ("(", ")", ".", "✓", "✔") or (
+                            len(st) <= 3
+                            and st.strip("(). ").upper() in ("A", "B", "C", "D", "E", "F")
+                            and not any(
+                                kw in sp.font_name.lower()
+                                for kw in ("katex", "cmmi", "cmsy", "cmex", "math")
+                            )
+                        ):
+                            continue
+                        if (
+                            "\u200b" in sp.text
+                            or any(ch.isdigit() for ch in st)
+                            or any(
+                                kw in sp.font_name.lower()
+                                for kw in ("katex", "cmmi", "cmsy", "cmex", "math")
+                            )
+                        ):
+                            has_genuine_denom_below = True
+                            break
+
+                if is_prose_underline and not has_genuine_denom_below:
+                    continue
+
                 has_katex_near = any(
                     not (sp.bbox.x1 < bar.x0 - 4.0 or sp.bbox.x0 > bar.x1 + 4.0)
-                    and abs(((sp.bbox.y0 + sp.bbox.y1) / 2.0) - ((bar.y0 + bar.y1) / 2.0)) <= 10.0
+                    and abs(((sp.bbox.y0 + sp.bbox.y1) / 2.0) - ((bar.y0 + bar.y1) / 2.0)) <= 8.0
                     and (
                         "\u200b" in sp.text
                         or any(kw in sp.font_name.lower() for kw in ("katex", "cmmi", "cmsy", "cmex", "math"))
                     )
                     for sp in direct_spans
                 )
-                if has_span_below or has_katex_near:
+                if has_genuine_denom_below or (not is_prose_underline and has_katex_near):
                     p_bars.append(bar)
 
             page_radical_boxes[p_num] = p_rads

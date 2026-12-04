@@ -422,27 +422,27 @@ class LayoutAnalyzer:
             if not horiz_ok:
                 break
 
-            # Guard 4: Direct Overlap Seed vs Bounded Transitive Link (Condition #2)
+            # Guard 4: Direct Overlap Seed vs Bounded Transitive Link (Condition #2, Fix 4)
+            direct_overlap = (
+                cand.bbox.y1 >= (anchor_line.bbox.y0 - 1.5)
+                or touches_anchor_bar
+            )
+            sep_from_prev_opts = cand.bbox.y0 - prev_opt_or_ans_y1
+
             if seed_box is None:
-                direct_overlap = (
-                    cand.bbox.y1 >= (anchor_line.bbox.y0 - 1.5)
-                    or touches_anchor_bar
-                )
-                if not direct_overlap:
+                if not direct_overlap or sep_from_prev_opts < 3.0:
                     break
                 seed_box = cand.bbox
                 moved_reversed.append(prev_block.lines.pop())
             else:
                 vert_gap = seed_box.y0 - cand.bbox.y1
-                sep_from_prev_opts = cand.bbox.y0 - prev_opt_or_ans_y1
                 horiz_overlaps_seed = not (
-                    cand.bbox.x1 < (seed_box.x0 - 4.0)
-                    or cand.bbox.x0 > (seed_box.x1 + 4.0)
+                    cand.bbox.x1 < (seed_box.x0 - 6.0)
+                    or cand.bbox.x0 > (seed_box.x1 + 6.0)
                 )
-                if (
-                    horiz_overlaps_seed
-                    and -1.5 <= vert_gap <= 3.0
-                    and sep_from_prev_opts >= 3.0
+                if sep_from_prev_opts >= 3.0 and (
+                    direct_overlap
+                    or (horiz_overlaps_seed and -16.0 <= vert_gap <= 3.0)
                 ):
                     seed_box = BoundingBox(
                         page_number=seed_box.page_number,
@@ -455,7 +455,10 @@ class LayoutAnalyzer:
                 else:
                     break
 
-        return list(reversed(moved_reversed))
+        return sorted(
+            moved_reversed,
+            key=lambda ln: (ln.page_number, round(ln.bbox.y0, 2), round(ln.bbox.x0, 2)),
+        )
 
     def segment_lines_into_blocks(
         self,

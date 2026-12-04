@@ -78,48 +78,53 @@ class TextExtractor:
             key=lambda s: (s.bbox.page_number, s.bbox.y0, s.bbox.x0),
         )
 
+        def _overlaps_bar_x(
+            sp: RichTextSpan, bar: BoundingBox, margin: float = 8.0
+        ) -> bool:
+            mid_x = (sp.bbox.x0 + sp.bbox.x1) / 2.0
+            return (
+                (bar.x0 - margin) <= mid_x <= (bar.x1 + margin)
+                or not (
+                    sp.bbox.x1 < (bar.x0 - margin)
+                    or sp.bbox.x0 > (bar.x1 + margin)
+                )
+            )
+
         def _separated_by_or_tied_to_fraction_bar(
             sp_a: RichTextSpan, cluster_spans: List[RichTextSpan]
         ) -> bool:
             if not bars:
                 return False
-            a_mid_x = (sp_a.bbox.x0 + sp_a.bbox.x1) / 2.0
             a_mid_y = (sp_a.bbox.y0 + sp_a.bbox.y1) / 2.0
             page_bars = [b for b in bars if b.page_number == sp_a.bbox.page_number]
             if not page_bars:
                 return False
 
-            # Check if sp_a sits directly above or below a horizontal fraction bar
-            a_over_bar: Optional[BoundingBox] = None
-            for bar in page_bars:
-                if (bar.x0 - 3.0) <= a_mid_x <= (bar.x1 + 3.0):
-                    bar_mid_y = (bar.y0 + bar.y1) / 2.0
-                    if abs(a_mid_y - bar_mid_y) <= 13.5:
-                        a_over_bar = bar
-                        break
+            # Find fraction bars that sp_a horizontally overlaps/straddles and is vertically close to
+            a_candidate_bars = [
+                bar
+                for bar in page_bars
+                if _overlaps_bar_x(sp_a, bar, margin=8.0)
+                and abs(a_mid_y - ((bar.y0 + bar.y1) / 2.0)) <= 13.5
+            ]
+            if not a_candidate_bars:
+                return False
 
             for c in cluster_spans:
-                c_mid_x = (c.bbox.x0 + c.bbox.x1) / 2.0
                 c_mid_y = (c.bbox.y0 + c.bbox.y1) / 2.0
                 upper_y = min(a_mid_y, c_mid_y)
                 lower_y = max(a_mid_y, c_mid_y)
-                for bar in page_bars:
+                for bar in a_candidate_bars:
+                    if not _overlaps_bar_x(c, bar, margin=8.0):
+                        continue
                     bar_mid_y = (bar.y0 + bar.y1) / 2.0
-                    x_overlaps = (
-                        (bar.x0 - 3.0) <= a_mid_x <= (bar.x1 + 3.0)
-                        or (bar.x0 - 3.0) <= c_mid_x <= (bar.x1 + 3.0)
-                    )
-                    if x_overlaps and (upper_y - 0.5) <= bar_mid_y <= (lower_y + 0.5):
-                        if abs(a_mid_y - c_mid_y) >= 1.5:
-                            return True
-                # Also prevent merging a fraction numerator/denominator into a whole-number baseline row
-                if a_over_bar is not None and abs(sp_a.bbox.y0 - c.bbox.y0) > 2.2:
-                    return True
-                for bar in page_bars:
-                    if (bar.x0 - 3.0) <= c_mid_x <= (bar.x1 + 3.0):
-                        bar_mid_y = (bar.y0 + bar.y1) / 2.0
-                        if abs(c_mid_y - bar_mid_y) <= 13.5 and abs(sp_a.bbox.y0 - c.bbox.y0) > 2.2:
-                            return True
+                    if abs(c_mid_y - bar_mid_y) > 13.5:
+                        continue
+                    # Both sp_a and c horizontally overlap/straddle the SAME fraction bar:
+                    if (upper_y - 0.5) <= bar_mid_y <= (lower_y + 0.5) and abs(a_mid_y - c_mid_y) >= 1.5:
+                        return True
+                    if abs(sp_a.bbox.y0 - c.bbox.y0) > 2.2:
+                        return True
             return False
 
         row_clusters: List[List[RichTextSpan]] = []

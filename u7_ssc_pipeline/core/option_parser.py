@@ -86,11 +86,13 @@ class OptionParser:
     def _is_pre_option_stacked_math_line(
         line: ReconstructedLine,
         col_intervals: List[Tuple[str, float, float]],
+        page_fraction_bars: Optional[List[BoundingBox]] = None,
     ) -> bool:
         """
         Return True if `line` (sitting immediately above an inline option row) is a
         stacked math numerator/whole-number line belonging to the options (e.g. Q64
-        `3  4  2  1` / `14  16  13  18`, Q67 `2  2`, Q75 `d²`) rather than question stem prose.
+        `3  4  2  1` / `14  16  13  18`, Q67 `2  2`, Q75 `d²`) rather than a question stem
+        denominator (`Q59` `0.05 x ...`, `Q69` `cosec2θ...`, `Q70` `2`) or stem prose.
         """
         txt = line.text.strip()
         if not txt:
@@ -100,7 +102,7 @@ class OptionParser:
             return False
         if re.search(r"[\u0900-\u097F]", txt):
             return False
-        # Reject lines with English prose words (4+ letters)
+        # Reject lines with English prose words (3+ letters not in allowed math tokens)
         words = re.findall(r"[A-Za-z]{3,}", txt)
         allowed_math_tokens = {"sin", "cos", "tan", "cot", "sec", "csc", "cosec", "log", "days", "day", "km", "cm", "hrs"}
         if any(w.lower() not in allowed_math_tokens for w in words):
@@ -111,9 +113,38 @@ class OptionParser:
         min_col_x = min(c[1] for c in col_intervals)
         max_col_x = max(c[2] for c in col_intervals)
 
+        # Direction Guard (Fix 3): Inspect page_fraction_bars on this page
+        bars_on_page = [
+            b
+            for b in (page_fraction_bars or [])
+            if b.page_number == line.page_number
+        ]
+        has_bar_below_at_option_height = False
+        if bars_on_page:
+            for bar in bars_on_page:
+                horiz_intersects = not (
+                    bar.x1 < (line.bbox.x0 - 6.0)
+                    or bar.x0 > (line.bbox.x1 + 6.0)
+                )
+                if not horiz_intersects and line.spans:
+                    horiz_intersects = any(
+                        not (bar.x1 < (sp.bbox.x0 - 4.0) or bar.x0 > (sp.bbox.x1 + 4.0))
+                        for sp in line.spans
+                        if sp.text.strip()
+                    )
+                if not horiz_intersects:
+                    continue
+                bar_mid_y = (bar.y0 + bar.y1) / 2.0
+                # If ANY fraction bar sits ABOVE `line` (within 15pt), `line` is a stem denominator!
+                if (line.bbox.y0 - 15.0) <= bar_mid_y <= (line.bbox.y0 + 3.0):
+                    return False
+                # Check if a paired fraction bar sits BELOW `line` at option height
+                if (line.bbox.y0 - 1.0) <= bar.y0 <= (line.bbox.y1 + 14.0):
+                    has_bar_below_at_option_height = True
+
+        matching_cols = set()
+        has_katex_or_digit = False
         if line.spans:
-            matching_cols = set()
-            has_katex_or_digit = False
             for sp in line.spans:
                 st = sp.text.strip()
                 if not st:
@@ -132,13 +163,25 @@ class OptionParser:
                     or any(ch.isdigit() for ch in st)
                 ):
                     has_katex_or_digit = True
-            return has_katex_or_digit and len(matching_cols) >= 1
+            if not (has_katex_or_digit and len(matching_cols) >= 1):
+                return False
+        else:
+            if not (
+                line.bbox.x0 >= (min_col_x - 6.0)
+                and line.bbox.x1 <= (max_col_x + 6.0)
+                and re.match(r"^[\d\s\.\+\-\−\×\÷\(\)\[\]²³⁴√a-zA-Z\u200b]+$", txt)
+            ):
+                return False
+            l_mid_x = (line.bbox.x0 + line.bbox.x1) / 2.0
+            for oid, c_left, c_right in col_intervals:
+                if c_left <= l_mid_x < c_right:
+                    matching_cols.add(oid)
 
-        return bool(
-            line.bbox.x0 >= (min_col_x - 6.0)
-            and line.bbox.x1 <= (max_col_x + 6.0)
-            and re.match(r"^[\d\s\.\+\-\−\×\÷\(\)\[\]²³⁴√a-zA-Z\u200b]+$", txt)
-        )
+        # When page_fraction_bars are present on the page, require either a paired fraction bar
+        # below `line` at option height OR `line` spanning >= 2 option columns (with zero bars above it).
+        if bars_on_page:
+            return has_bar_below_at_option_height or len(matching_cols) >= 2
+        return True
 
     def _slice_line_spans_by_columns(
         self,
@@ -175,6 +218,185 @@ class OptionParser:
                 break
         return sliced
 
+    def _stitch_split_correct_ans_lines(
+        self, ordered_lines: List[ReconstructedLine]
+    ) -> Tuple[List[ReconstructedLine], List[str], Optional[int], Optional[float]]:
+        """
+        Fix 1.2: Defensive stitcher when `Correct Ans:` without trailing `A..F` sits on one
+        ReconstructedLine and its single answer letter `A..F` at `x >= 490` was split onto
+        an adjacent line within `<= 6.5pt` vertically (`Q67`, `Q69`).
+        """
+        bare_ans_re = re.compile(r"\bCorrect\s*Ans(?:wer)?\s*[:\-]?\s*$", re.IGNORECASE)
+        trailing_ans_letter_re = re.compile(r"(?:^|\s)([A-Fa-f1-6])\s*$")
+        stitched_ticks: List[str] = []
+        ans_page: Optional[int] = None
+        ans_y1: Optional[float] = None
+
+        working = list(ordered_lines)
+        for i, ln in enumerate(working):
+            # If this line already has a full `Correct Ans: X`, skip stitching
+            if CORRECT_ANS_RE.search(ln.text):
+                continue
+            if not re.search(r"\bCorrect\s*Ans(?:wer)?\b", ln.text, re.IGNORECASE):
+                continue
+
+            # Look for an adjacent line on the same page within <= 6.5pt vertically
+            # that has a trailing single letter A..F at x >= 490
+            for j, other in enumerate(working):
+                if i == j or other.page_number != ln.page_number:
+                    continue
+                if (
+                    abs(other.bbox.y0 - ln.bbox.y0) > 6.5
+                    and abs(((other.bbox.y0 + other.bbox.y1) / 2.0) - ((ln.bbox.y0 + ln.bbox.y1) / 2.0)) > 6.5
+                ):
+                    continue
+
+                found_tok: Optional[str] = None
+                new_other_spans = list(other.spans)
+                new_other_text = other.text
+
+                if other.spans:
+                    rightmost_spans = sorted(other.spans, key=lambda s: s.bbox.x0)
+                    last_sp = rightmost_spans[-1]
+                    if last_sp.bbox.x0 >= 490.0:
+                        m_sp = re.match(r"^\s*([A-Fa-f1-6])\s*$", last_sp.text)
+                        if m_sp:
+                            found_tok = m_sp.group(1).upper()
+                            new_other_spans = [s for s in other.spans if s is not last_sp]
+                            new_other_text = re.sub(r"\s*[A-Fa-f1-6]\s*$", "", other.text).strip()
+                if found_tok is None and other.bbox.x1 >= 490.0:
+                    m_txt = trailing_ans_letter_re.search(other.text)
+                    if m_txt and (other.bbox.x0 >= 490.0 or len(other.text.strip()) == 1 or m_txt.start() > 0):
+                        found_tok = m_txt.group(1).upper()
+                        new_other_text = other.text[: m_txt.start()].strip()
+                        if other.spans:
+                            new_other_spans = [
+                                s
+                                for s in other.spans
+                                if not (s.bbox.x0 >= 490.0 and re.match(r"^\s*[A-Fa-f1-6]\s*$", s.text))
+                            ]
+
+                if found_tok:
+                    mapped = OPTION_INDEX_TO_ID.get(found_tok)
+                    if mapped and mapped not in stitched_ticks:
+                        stitched_ticks.append(mapped)
+                        ans_page = ln.page_number
+                        ans_y1 = max(ln.bbox.y1, other.bbox.y1) if ans_y1 is None else max(ans_y1, ln.bbox.y1, other.bbox.y1)
+                    # Strip bare `Correct Ans:` from ln and update `other` without the trailing letter
+                    cleaned_ln_txt = bare_ans_re.sub(" ", ln.text).strip()
+                    cleaned_ln_spans = [
+                        s for s in ln.spans if not re.search(r"Correct\s*Ans", s.text, re.IGNORECASE)
+                    ]
+                    working[i] = ReconstructedLine(
+                        page_number=ln.page_number,
+                        text=cleaned_ln_txt,
+                        bbox=ln.bbox,
+                        spans=cleaned_ln_spans,
+                    )
+                    working[j] = ReconstructedLine(
+                        page_number=other.page_number,
+                        text=new_other_text,
+                        bbox=other.bbox,
+                        spans=new_other_spans,
+                    )
+                    break
+
+        return working, stitched_ticks, ans_page, ans_y1
+
+    def _precompute_row_band_column_bounds(
+        self,
+        lines: List[ReconstructedLine],
+        allow_numeric_markers: bool,
+    ) -> List[Tuple[int, float, float, List[Tuple[str, float, float]]]]:
+        """
+        Fix 2.2: Pre-scan all option markers `(A)..(F)` across `lines` and group markers on the
+        same page whose `y0` values sit within `<= 10.0pt` of each other into unified row bands.
+        Ensures that when `(C)` sits `3.5–10pt` lower than `(A),(B),(D)` (e.g. `Q75` where `(C)` is
+        at `y=394.40` vs `(A),(B),(D)` at `y=387.34`), `(C)`'s `x0` (`265.84`) is included BEFORE
+        computing `row_col_intervals`, so `(B)` ends strictly at `263.84` and never steals `(C)`'s math.
+        Returns a list of `(page_number, band_y0_min, band_y0_max, col_intervals)`.
+        """
+        # Collect (page_number, y0, opt_id, marker_x0, line_x1)
+        discovered: List[Tuple[int, float, str, float, float]] = []
+        for ln in lines:
+            txt = ln.text.strip()
+            if not txt:
+                continue
+            matches = list(INLINE_MULTI_OPTIONS_RE.finditer(txt))
+            if len(matches) >= 2:
+                markers: List[str] = []
+                valid = True
+                for m in matches:
+                    raw_m = (m.group(1) or m.group(2) or "").upper()
+                    if not allow_numeric_markers and raw_m.isdigit():
+                        valid = False
+                        break
+                    oid = OPTION_INDEX_TO_ID.get(raw_m)
+                    if not oid:
+                        valid = False
+                        break
+                    markers.append(oid)
+                if valid:
+                    x0s = self._resolve_inline_marker_x0_positions(ln, matches, markers)
+                    for oid, mx0 in zip(markers, x0s):
+                        discovered.append((ln.page_number, ln.bbox.y0, oid, mx0, ln.bbox.x1))
+                continue
+
+            m_s = SINGLE_OPTION_LINE_RE.match(txt)
+            if m_s:
+                raw_m = (m_s.group("m1") or m_s.group("m2") or "").upper()
+                if not allow_numeric_markers and raw_m.isdigit():
+                    continue
+                oid = OPTION_INDEX_TO_ID.get(raw_m)
+                if oid:
+                    # Find exact x0 of the single marker token
+                    m_inline = list(INLINE_MULTI_OPTIONS_RE.finditer(txt))
+                    if m_inline:
+                        x0s = self._resolve_inline_marker_x0_positions(ln, [m_inline[0]], [oid])
+                        mx0 = x0s[0]
+                    else:
+                        mx0 = ln.bbox.x0
+                    discovered.append((ln.page_number, ln.bbox.y0, oid, mx0, ln.bbox.x1))
+
+        if len(discovered) < 2:
+            return []
+
+        # Group by page and vertical band (y_diff <= 10.0pt from band min_y0)
+        discovered.sort(key=lambda item: (item[0], item[1], item[3]))
+        bands: List[List[Tuple[int, float, str, float, float]]] = []
+        for item in discovered:
+            pg, y0, oid, mx0, lx1 = item
+            if (
+                bands
+                and bands[-1][0][0] == pg
+                and abs(y0 - bands[-1][0][1]) <= 10.0
+                and oid not in {b[2] for b in bands[-1]}
+            ):
+                bands[-1].append(item)
+            else:
+                bands.append([item])
+
+        band_results: List[Tuple[int, float, float, List[Tuple[str, float, float]]]] = []
+        for band in bands:
+            if len(band) < 2:
+                continue
+            pg = band[0][0]
+            min_y0 = min(b[1] for b in band)
+            max_y0 = max(b[1] for b in band)
+            max_lx1 = max(b[4] for b in band)
+            # Sort strictly left-to-right by marker_x0
+            band_sorted = sorted(band, key=lambda b: b[3])
+            intervals: List[Tuple[str, float, float]] = []
+            for idx, (_, _, oid, mx0, _) in enumerate(band_sorted):
+                c_left = max(0.0, mx0 - 4.0)
+                if (idx + 1) < len(band_sorted):
+                    c_right = max(c_left + 14.0, band_sorted[idx + 1][3] - 2.0)
+                else:
+                    c_right = min(508.0, max(max_lx1 + 25.0, mx0 + 120.0))
+                intervals.append((oid, c_left, c_right))
+            band_results.append((pg, min_y0, max_y0, intervals))
+        return band_results
+
     def split_question_and_options(
         self,
         lines: List[ReconstructedLine],
@@ -190,17 +412,30 @@ class OptionParser:
         exact marker-`x0` column interval slicing, 2D vector fraction/radical provenance
         (`ADR-002`), and `Correct Ans: A..F` markers across the entire question block.
         """
+        fb_list = page_fraction_bars or []
+        rad_list = page_radical_boxes or []
+
         # 1. Cluster horizontal lines by row (`|y0 - y0| <= 3.5pt`) and sort left-to-right by `bbox.x0`
         ordered_lines = self.text_extractor.cluster_and_order_lines_by_row(
             lines, y_tolerance=3.5
         )
 
+        # 1b. Fix 1.2: Defensive stitcher for split `Correct Ans:` and trailing answer letter `A..F` at x >= 490
+        ordered_lines, stitched_ticks, stitched_page, stitched_y1 = (
+            self._stitch_split_correct_ans_lines(ordered_lines)
+        )
+
         # 2. Scan and strip `Correct Ans: A..F` from every line in the question block
         # so it never leaks into Option D or stem text, regardless of minor y jitter.
-        ticked_options: List[str] = []
-        correct_ans_page = ordered_lines[0].page_number if ordered_lines else 1
-        correct_ans_y1: Optional[float] = None
+        ticked_options: List[str] = list(stitched_ticks)
+        correct_ans_page = (
+            stitched_page
+            if stitched_page is not None
+            else (ordered_lines[0].page_number if ordered_lines else 1)
+        )
+        correct_ans_y1: Optional[float] = stitched_y1
         cleaned_input_lines: List[ReconstructedLine] = []
+        bare_ans_strip_re = re.compile(r"\bCorrect\s*Ans(?:wer)?\s*[:\-]?\s*$", re.IGNORECASE)
 
         for line in ordered_lines:
             raw_txt = line.text
@@ -221,6 +456,7 @@ class OptionParser:
                 )
 
             stripped_txt = CORRECT_ANS_RE.sub(" ", raw_txt).strip()
+            stripped_txt = bare_ans_strip_re.sub(" ", stripped_txt).strip()
             # Filter out spans that belong solely to "Correct Ans: X"
             filtered_spans = [
                 sp
@@ -239,8 +475,6 @@ class OptionParser:
                 )
 
         # Detect whether this question block uses lettered options (A..F).
-        # When lettered options (e.g. (A), (B), (C), (D)) are present, numbered lines
-        # like "1. Statement one", "2. Statement two" are question stem statements, NOT options.
         lettered_hits = set()
         for ln in cleaned_input_lines:
             t = ln.text.strip()
@@ -254,6 +488,19 @@ class OptionParser:
                 if tok in ("A", "B", "C", "D", "E", "F"):
                     lettered_hits.add(tok)
         has_lettered_options = len(lettered_hits) >= 2
+
+        # Fix 2.2: Pre-compute unified 10pt row-band column intervals across all option markers
+        row_bands = self._precompute_row_band_column_bounds(
+            cleaned_input_lines, allow_numeric_markers=not has_lettered_options
+        )
+
+        def _lookup_band_intervals(
+            pg: int, y0: float
+        ) -> Optional[List[Tuple[str, float, float]]]:
+            for b_pg, b_y0_min, b_y0_max, b_intervals in row_bands:
+                if b_pg == pg and (b_y0_min - 2.0) <= y0 <= (b_y0_max + 2.0):
+                    return b_intervals
+            return None
 
         stem_lines: List[ReconstructedLine] = []
         raw_option_groups: Dict[str, List[ReconstructedLine]] = {}
@@ -269,11 +516,17 @@ class OptionParser:
             if not txt:
                 continue
 
+            band_override = _lookup_band_intervals(line.page_number, line.bbox.y0)
+
             # Check if a single line contains 2 or more inline options (e.g., "(A) 10  (B) 20  (C) 30  (D) 40")
             inline_splits, row_col_intervals = self._try_split_inline_options_line_with_columns(
-                line, allow_numeric_markers=not has_lettered_options
+                line,
+                allow_numeric_markers=not has_lettered_options,
+                override_col_intervals=band_override,
             )
             if len(inline_splits) >= 2:
+                if band_override:
+                    row_col_intervals = band_override
                 for oid, c_left, c_right in row_col_intervals:
                     opt_col_bounds[oid] = (c_left, c_right)
 
@@ -287,7 +540,9 @@ class OptionParser:
                             tail_cand.page_number == line.page_number
                             and 0.0 <= (line.bbox.y0 - tail_cand.bbox.y0) <= 15.5
                             and self._is_pre_option_stacked_math_line(
-                                tail_cand, row_col_intervals
+                                tail_cand,
+                                row_col_intervals,
+                                page_fraction_bars=fb_list,
                             )
                         ):
                             pre_opt_math_lines.append(stem_lines.pop())
@@ -299,16 +554,42 @@ class OptionParser:
                         ):
                             raw_option_groups.setdefault(s_oid, []).append(s_ln)
 
+                # Also if line had spans belonging to a jittered marker column (e.g. Q75 (C) spans on the (A)(B)(D) line),
+                # route those spans to that column
+                present_oids = {oid for oid, _, _ in inline_splits}
                 for opt_id, opt_line, is_ticked in inline_splits:
                     raw_option_groups.setdefault(opt_id, []).append(opt_line)
                     if is_ticked and opt_id not in ticked_options:
                         ticked_options.append(opt_id)
                     current_opt_id = opt_id
 
+                if band_override and line.spans:
+                    for b_oid, b_left, b_right in band_override:
+                        if b_oid in present_oids:
+                            continue
+                        extra_col_spans = [
+                            sp
+                            for sp in line.spans
+                            if sp.text.strip()
+                            and b_left <= ((sp.bbox.x0 + sp.bbox.x1) / 2.0) < b_right
+                        ]
+                        if extra_col_spans:
+                            raw_option_groups.setdefault(b_oid, []).append(
+                                self.text_extractor._build_line_from_group(extra_col_spans)
+                            )
+
                 active_inline_columns = row_col_intervals
                 active_inline_page = line.page_number
-                active_inline_row_y0 = line.bbox.y0
-                active_inline_row_y1 = line.bbox.y1
+                active_inline_row_y0 = (
+                    min(active_inline_row_y0, line.bbox.y0)
+                    if active_inline_row_y0 is not None
+                    else line.bbox.y0
+                )
+                active_inline_row_y1 = (
+                    max(active_inline_row_y1, line.bbox.y1)
+                    if active_inline_row_y1 is not None
+                    else line.bbox.y1
+                )
                 continue
 
             m = SINGLE_OPTION_LINE_RE.match(txt)
@@ -323,10 +604,6 @@ class OptionParser:
                     or (is_parenthesized and mapped_id in ("A", "B", "C", "D") and not stem_lines)
                     or (is_parenthesized and mapped_id in ("A", "B", "C", "D") and raw_option_groups)
                 ):
-                    # If this single option marker (e.g. (A) or (B) on a jittered row) sits on the
-                    # same vertical band (`|y0 - prev_opt_y0| <= 4.0pt`) as an already collected option,
-                    # update `opt_col_bounds` and `active_inline_columns` so stacked numerators/denominators
-                    # slice cleanly across columns!
                     current_opt_id = mapped_id
                     body_text = m.group("body").strip()
                     has_tick = bool(m.group("tick")) or ("✓" in body_text) or ("✔" in body_text)
@@ -335,38 +612,101 @@ class OptionParser:
                     if has_tick and mapped_id not in ticked_options:
                         ticked_options.append(mapped_id)
 
-                    cleaned_line = ReconstructedLine(
-                        page_number=line.page_number,
-                        text=body_text,
-                        bbox=line.bbox,
-                        spans=line.spans,
-                    )
+                    if band_override:
+                        for b_oid, b_left, b_right in band_override:
+                            opt_col_bounds[b_oid] = (b_left, b_right)
 
-                    # Check if a stacked numerator for this single option was just placed at the tail
-                    # of the previous option or stem on the same horizontal column
+                    # Filter spans to this option's column if part of a multi-column band (e.g. Q75 (C) at y=394.40)
+                    own_bounds = opt_col_bounds.get(mapped_id)
+                    if own_bounds and line.spans:
+                        c_left, c_right = own_bounds
+                        own_spans = [
+                            sp
+                            for sp in line.spans
+                            if sp.text.strip()
+                            and c_left <= ((sp.bbox.x0 + sp.bbox.x1) / 2.0) < c_right
+                        ]
+                        own_spans = self._strip_leading_option_marker_spans(own_spans, mapped_id)
+                        # Route any spans on this line that fall in OTHER columns of the band to their owning options
+                        if band_override:
+                            for b_oid, b_left, b_right in band_override:
+                                if b_oid == mapped_id:
+                                    continue
+                                other_sp = [
+                                    sp
+                                    for sp in line.spans
+                                    if sp.text.strip()
+                                    and b_left <= ((sp.bbox.x0 + sp.bbox.x1) / 2.0) < b_right
+                                ]
+                                if other_sp:
+                                    raw_option_groups.setdefault(b_oid, []).append(
+                                        self.text_extractor._build_line_from_group(other_sp)
+                                    )
+                        cleaned_line = ReconstructedLine(
+                            page_number=line.page_number,
+                            text=body_text,
+                            bbox=BoundingBox(
+                                line.page_number,
+                                max(c_left, line.bbox.x0),
+                                line.bbox.y0,
+                                min(c_right, max(line.bbox.x0 + 18.0, line.bbox.x1)),
+                                line.bbox.y1,
+                            ),
+                            spans=own_spans,
+                        )
+                    else:
+                        cleaned_line = ReconstructedLine(
+                            page_number=line.page_number,
+                            text=body_text,
+                            bbox=line.bbox,
+                            spans=self._strip_leading_option_marker_spans(line.spans, mapped_id),
+                        )
+
+                    # Check if a stacked numerator for this single option was just placed at the tail of stem_lines
                     if mapped_id == "A" and not raw_option_groups and len(stem_lines) >= 2:
-                        single_col = [(mapped_id, max(0.0, line.bbox.x0 - 4.0), max(line.bbox.x1 + 60.0, line.bbox.x0 + 120.0))]
+                        single_col = (
+                            band_override
+                            if band_override
+                            else [(mapped_id, max(0.0, line.bbox.x0 - 4.0), max(line.bbox.x1 + 60.0, line.bbox.x0 + 120.0))]
+                        )
                         pre_single: List[ReconstructedLine] = []
                         while len(stem_lines) >= 2:
                             tc = stem_lines[-1]
                             if (
                                 tc.page_number == line.page_number
                                 and 0.0 <= (line.bbox.y0 - tc.bbox.y0) <= 15.0
-                                and self._is_pre_option_stacked_math_line(tc, single_col)
+                                and self._is_pre_option_stacked_math_line(
+                                    tc, single_col, page_fraction_bars=fb_list
+                                )
                             ):
                                 pre_single.append(stem_lines.pop())
                             else:
                                 break
                         for pl in reversed(pre_single):
-                            raw_option_groups.setdefault(mapped_id, []).append(pl)
+                            for s_oid, s_ln in self._slice_line_spans_by_columns(pl, single_col):
+                                raw_option_groups.setdefault(s_oid, []).append(s_ln)
 
                     raw_option_groups.setdefault(mapped_id, []).append(cleaned_line)
-                    active_inline_columns = []
+                    # Keep active_inline_columns alive if this single option belongs to a multi-column band (e.g. Q75 (C))
+                    if band_override:
+                        active_inline_columns = band_override
+                        active_inline_page = line.page_number
+                        active_inline_row_y0 = (
+                            min(active_inline_row_y0, line.bbox.y0)
+                            if active_inline_row_y0 is not None
+                            else line.bbox.y0
+                        )
+                        active_inline_row_y1 = (
+                            max(active_inline_row_y1, line.bbox.y1)
+                            if active_inline_row_y1 is not None
+                            else line.bbox.y1
+                        )
+                    else:
+                        active_inline_columns = []
                     continue
 
             # If we are inside an inline multi-column option row band, slice post-marker
-            # denominator / continuation lines (within 14pt below the inline option row)
-            # strictly across the active column intervals `[col_x0[i] - 4.0, col_x0[i+1] - 2.0)`.
+            # denominator / continuation lines strictly across active_inline_columns.
             if (
                 active_inline_columns
                 and active_inline_page == line.page_number
@@ -390,7 +730,6 @@ class OptionParser:
                     and line.page_number == correct_ans_page
                     and line.bbox.y0 > (correct_ans_y1 + 8.0)
                 ):
-                    # Passed Correct Ans row and denominator band; stop option continuation absorption
                     current_opt_id = None
                     active_inline_columns = []
                     continue
@@ -416,12 +755,12 @@ class OptionParser:
                 for oid, grp in raw_option_groups.items()
                 if grp
             }
-            sorted_oids = sorted(first_lines.keys(), key=lambda k: (round(first_lines[k].bbox.y0 / 6.0), first_lines[k].bbox.x0))
-            # Group by horizontal row (`|y0 - y0| <= 6.0pt`)
+            sorted_oids = sorted(first_lines.keys(), key=lambda k: (round(first_lines[k].bbox.y0 / 10.0), first_lines[k].bbox.x0))
+            # Group by horizontal row (`|y0 - y0| <= 10.0pt`)
             row_groups: List[List[str]] = []
             for oid in sorted_oids:
                 ln0 = first_lines[oid]
-                if row_groups and abs(ln0.bbox.y0 - first_lines[row_groups[-1][0]].bbox.y0) <= 6.0:
+                if row_groups and abs(ln0.bbox.y0 - first_lines[row_groups[-1][0]].bbox.y0) <= 10.0:
                     row_groups[-1].append(oid)
                 else:
                     row_groups.append([oid])
@@ -438,45 +777,50 @@ class OptionParser:
                         )
                         opt_col_bounds[oid] = (c_left, c_right)
 
-            # Re-attribute any misplaced spans that crossed column boundaries on multi-column rows
-            if opt_col_bounds:
-                all_col_intervals = [
-                    (oid, bounds[0], bounds[1])
-                    for oid, bounds in sorted(opt_col_bounds.items(), key=lambda kv: kv[1][0])
-                ]
-                # Re-slice any extra lines in raw_option_groups[oid][1:] across all_col_intervals
-                reattributed_extras: Dict[str, List[ReconstructedLine]] = {
-                    oid: [] for oid in raw_option_groups
-                }
-                for oid, grp in list(raw_option_groups.items()):
-                    if len(grp) <= 1:
-                        continue
-                    head_line = grp[0]
-                    extra_lines = grp[1:]
-                    raw_option_groups[oid] = [head_line]
-                    for ex_ln in extra_lines:
-                        sliced_pairs = self._slice_line_spans_by_columns(
-                            ex_ln, all_col_intervals
-                        )
-                        if sliced_pairs:
-                            for target_oid, s_ln in sliced_pairs:
-                                reattributed_extras.setdefault(target_oid, []).append(s_ln)
-                        else:
-                            reattributed_extras.setdefault(oid, []).append(ex_ln)
-                for target_oid, ex_list in reattributed_extras.items():
-                    if ex_list:
-                        raw_option_groups.setdefault(target_oid, []).extend(ex_list)
+        # Re-attribute any misplaced spans that crossed column boundaries on multi-column rows
+        if opt_col_bounds and len(raw_option_groups) >= 2:
+            all_col_intervals = [
+                (oid, bounds[0], bounds[1])
+                for oid, bounds in sorted(opt_col_bounds.items(), key=lambda kv: kv[1][0])
+            ]
+            reattributed_extras: Dict[str, List[ReconstructedLine]] = {
+                oid: [] for oid in raw_option_groups
+            }
+            for oid, grp in list(raw_option_groups.items()):
+                if len(grp) <= 1:
+                    continue
+                head_line = grp[0]
+                extra_lines = grp[1:]
+                raw_option_groups[oid] = [head_line]
+                for ex_ln in extra_lines:
+                    sliced_pairs = self._slice_line_spans_by_columns(
+                        ex_ln, all_col_intervals
+                    )
+                    if sliced_pairs:
+                        for target_oid, s_ln in sliced_pairs:
+                            reattributed_extras.setdefault(target_oid, []).append(s_ln)
+                    else:
+                        reattributed_extras.setdefault(oid, []).append(ex_ln)
+            for target_oid, ex_list in reattributed_extras.items():
+                if ex_list:
+                    raw_option_groups.setdefault(target_oid, []).extend(ex_list)
 
-                # Check if any trailing stem line within 15pt above the first option row was a pre-option numerator
-                min_opt_y0 = min(first_lines[oid].bbox.y0 for oid in first_lines)
-                opt_pg = next(iter(first_lines.values())).page_number
+            # Check if any trailing stem line within 15.5pt above the first option row was a pre-option numerator
+            first_lines_non_empty = {
+                oid: grp[0] for oid, grp in raw_option_groups.items() if grp
+            }
+            if first_lines_non_empty:
+                min_opt_y0 = min(first_lines_non_empty[oid].bbox.y0 for oid in first_lines_non_empty)
+                opt_pg = next(iter(first_lines_non_empty.values())).page_number
                 pre_lines_recovered: List[ReconstructedLine] = []
                 while len(stem_lines) >= 2:
                     tc = stem_lines[-1]
                     if (
                         tc.page_number == opt_pg
                         and 0.0 <= (min_opt_y0 - tc.bbox.y0) <= 15.5
-                        and self._is_pre_option_stacked_math_line(tc, all_col_intervals)
+                        and self._is_pre_option_stacked_math_line(
+                            tc, all_col_intervals, page_fraction_bars=fb_list
+                        )
                     ):
                         pre_lines_recovered.append(stem_lines.pop())
                     else:
@@ -484,9 +828,6 @@ class OptionParser:
                 for pl in reversed(pre_lines_recovered):
                     for s_oid, s_ln in self._slice_line_spans_by_columns(pl, all_col_intervals):
                         raw_option_groups.setdefault(s_oid, []).insert(0, s_ln)
-
-        fb_list = page_fraction_bars or []
-        rad_list = page_radical_boxes or []
 
         extracted_options: List[ExtractedOption] = []
         for opt_id in ALL_ORDERED_OPTION_IDS:
@@ -536,14 +877,15 @@ class OptionParser:
                 c_left = max(0.0, raw_x0 - 4.0)
                 c_right = min(508.0, max(raw_x1 + 30.0, raw_x0 + 115.0))
 
-            # Step 6C: Check intersecting 're' fraction bars and 'c' radical boxes in this option's column
+            # Step 6C (Fix 5.1): Check intersecting 're' fraction bars and 'c' radical boxes in this option's column
+            # Use tight +-4.5pt vertical window around [raw_y0, raw_y1] so neighbor rows/stem underlines never match
             opt_bars = [
                 b
                 for b in fb_list
                 if b.page_number == first_pg
                 and (c_left - 2.0) <= ((b.x0 + b.x1) / 2.0) <= (c_right + 2.0)
                 and not (b.x1 < (raw_x0 - 6.0) or b.x0 > (c_right + 2.0))
-                and (raw_y0 - 11.0) <= ((b.y0 + b.y1) / 2.0) <= (raw_y1 + 11.0)
+                and (raw_y0 - 4.5) <= ((b.y0 + b.y1) / 2.0) <= (raw_y1 + 4.5)
             ]
             opt_rads = [
                 r
@@ -551,7 +893,7 @@ class OptionParser:
                 if r.page_number == first_pg
                 and (c_left - 2.0) <= r.x0 <= (c_right + 2.0)
                 and not (r.x1 < (raw_x0 - 6.0) or r.x0 > (c_right + 2.0))
-                and (raw_y0 - 11.0) <= ((r.y0 + r.y1) / 2.0) <= (raw_y1 + 11.0)
+                and (raw_y0 - 4.5) <= ((r.y0 + r.y1) / 2.0) <= (raw_y1 + 4.5)
             ]
 
             # Also detect stacked 2D fraction when multiple vertical KaTeX/zero-width tiers exist in the option column
@@ -580,10 +922,6 @@ class OptionParser:
             )
 
             # Lossless 2D Math Option Policy (ADR-002):
-            # When an option contains stacked 2D fractions or unrendered vector radicals,
-            # clear `text_en` / `text_hi` to "" so flattened garbage ('1123 days', '5 days', 'r : d d2')
-            # is never rendered alongside/instead of the 300-DPI PNG crop (`image_url`),
-            # while keeping `raw_text_en` populated for traceability.
             if has_unrendered_vec:
                 final_en = ""
                 final_hi = None if force_english_only else ""
@@ -630,6 +968,65 @@ class OptionParser:
 
         return stem_lines, extracted_options, evidence
 
+    @staticmethod
+    def _strip_leading_option_marker_spans(
+        spans: List[RichTextSpan], opt_id: str
+    ) -> List[RichTextSpan]:
+        """
+        Strip leading option marker spans from `spans`, supporting both combined spans
+        (`'(B) 12 days'`) and split Prepp Type3 marker spans (`['(', 'B', ')', '12 days']`).
+        """
+        if not spans:
+            return []
+        ordered = sorted(spans, key=lambda s: s.bbox.x0)
+        # Check if leading 2 or 3 spans form `(` + `opt_id` + `)` or `opt_id` + `.` / `)`
+        non_empty_indices = [i for i, s in enumerate(ordered) if s.text.strip()]
+        if len(non_empty_indices) >= 3:
+            i0, i1, i2 = non_empty_indices[0], non_empty_indices[1], non_empty_indices[2]
+            t0, t1, t2 = ordered[i0].text.strip(), ordered[i1].text.strip(), ordered[i2].text.strip()
+            if t0 == "(" and t1.upper() == opt_id.upper() and t2 == ")":
+                return [s for idx, s in enumerate(ordered) if idx > i2]
+        if len(non_empty_indices) >= 2:
+            i0, i1 = non_empty_indices[0], non_empty_indices[1]
+            t0, t1 = ordered[i0].text.strip(), ordered[i1].text.strip()
+            if (
+                (t0 == "(" and re.match(rf"^{re.escape(opt_id)}\s*\)$", t1, re.IGNORECASE))
+                or (re.match(rf"^\(\s*{re.escape(opt_id)}$", t0, re.IGNORECASE) and t1 == ")")
+                or (t0.upper() == opt_id.upper() and t1 in (".", ")"))
+            ):
+                return [s for idx, s in enumerate(ordered) if idx > i1]
+
+        result: List[RichTextSpan] = []
+        stripped_first = False
+        for sp in ordered:
+            if not stripped_first and sp.text.strip():
+                cleaned_sp_t = re.sub(
+                    rf"^\s*(?:\(\s*{re.escape(opt_id)}\s*\)|{re.escape(opt_id)}[\.\)])\s*",
+                    "",
+                    sp.text,
+                    flags=re.IGNORECASE,
+                )
+                if cleaned_sp_t != sp.text:
+                    stripped_first = True
+                    if cleaned_sp_t.strip():
+                        result.append(
+                            RichTextSpan(
+                                text=cleaned_sp_t,
+                                bbox=sp.bbox,
+                                font_name=sp.font_name,
+                                font_size=sp.font_size,
+                                is_bold=sp.is_bold,
+                                is_italic=sp.is_italic,
+                                is_underlined=sp.is_underlined,
+                                is_strikethrough=sp.is_strikethrough,
+                                is_superscript=sp.is_superscript,
+                                is_subscript=sp.is_subscript,
+                            )
+                        )
+                    continue
+            result.append(sp)
+        return result
+
     def _resolve_inline_marker_x0_positions(
         self,
         line: ReconstructedLine,
@@ -637,8 +1034,10 @@ class OptionParser:
         extracted_markers: List[str],
     ) -> List[float]:
         """
-        Measure exact `col_x0[i]` from the actual span containing each matched `(A)..(F)`
-        marker token rather than assuming equal `width / len(matches)` column widths (`ADR-003`).
+        Fix 2.1: Measure exact `col_x0[i]` from `line.spans` by reconstructing the exact
+        character-to-span map using `_build_line_from_group` spacing rules.
+        Handles Prepp Type3 split option markers `['(', 'B', ')']` cleanly so each match
+        resolves directly to the exact `sp.bbox.x0` of `'('` with zero proportional error.
         """
         txt = line.text.strip()
         if not line.spans:
@@ -646,40 +1045,98 @@ class OptionParser:
             return [line.bbox.x0 + idx * width_per_opt for idx in range(len(matches))]
 
         ordered_spans = sorted(line.spans, key=lambda s: s.bbox.x0)
-        used_span_indices = set()
+        dev_re = re.compile(r"[\u0900-\u097F]")
+        lat_re = re.compile(r"[A-Za-z]")
+
+        # Build character-level provenance list: (char, Optional[RichTextSpan], char_offset_in_span)
+        raw_char_map: List[Tuple[str, Optional[RichTextSpan], int]] = []
+        prev_x1: Optional[float] = None
+        prev_text: str = ""
+
+        for sp in ordered_spans:
+            chunk = sp.text
+            if not chunk:
+                continue
+            needs_space = False
+            if prev_x1 is not None and (sp.bbox.x0 - prev_x1) > 2.0:
+                needs_space = True
+            elif prev_text and chunk:
+                p_last = prev_text.rstrip()[-1:] if prev_text.rstrip() else ""
+                c_first = chunk.lstrip()[:1] if chunk.lstrip() else ""
+                if p_last and c_first:
+                    if (
+                        (dev_re.match(p_last) and lat_re.match(c_first))
+                        or (lat_re.match(p_last) and dev_re.match(c_first))
+                    ):
+                        if not prev_text.endswith(" ") and not chunk.startswith(" "):
+                            needs_space = True
+
+            if (
+                needs_space
+                and raw_char_map
+                and raw_char_map[-1][0] != " "
+                and not chunk.startswith(" ")
+            ):
+                raw_char_map.append((" ", None, 0))
+
+            for k, ch in enumerate(chunk):
+                raw_char_map.append((ch, sp, k))
+            prev_x1 = max(prev_x1, sp.bbox.x1) if prev_x1 is not None else sp.bbox.x1
+            prev_text = chunk
+
+        # Collapse multiple spaces and strip leading/trailing spaces identically to _build_line_from_group
+        collapsed_map: List[Tuple[str, Optional[RichTextSpan], int]] = []
+        for entry in raw_char_map:
+            if entry[0] == " " and collapsed_map and collapsed_map[-1][0] == " ":
+                continue
+            collapsed_map.append(entry)
+        while collapsed_map and collapsed_map[0][0].isspace():
+            collapsed_map.pop(0)
+        while collapsed_map and collapsed_map[-1][0].isspace():
+            collapsed_map.pop()
+
+        rebuilt_str = "".join(c[0] for c in collapsed_map)
+
         col_x0_list: List[float] = []
+        search_cursor = 0
 
-        for idx, (m, opt_id) in enumerate(zip(matches, extracted_markers)):
+        for m, opt_id in zip(matches, extracted_markers):
             token_str = m.group(0).strip()
-            raw_tok = (m.group(1) or m.group(2) or opt_id).upper()
-            found_x0: Optional[float] = None
+            # Determine exact start index of token_str in rebuilt_str
+            m_start = m.start()
+            while m_start < len(txt) and txt[m_start].isspace():
+                m_start += 1
 
-            for sp_idx, sp in enumerate(ordered_spans):
-                if sp_idx in used_span_indices:
-                    continue
-                sp_t = sp.text
-                if not sp_t.strip():
-                    continue
-                # Look for exact marker token `(A)`, `A.`, etc. in this span
-                pos = sp_t.find(token_str)
-                if pos == -1:
-                    m_sp = re.search(
-                        rf"(?:\(\s*{re.escape(raw_tok)}\s*\)|(?<!\w){re.escape(raw_tok)}[\.\)])",
-                        sp_t,
-                        re.IGNORECASE,
-                    )
-                    if m_sp:
-                        pos = m_sp.start()
+            target_idx: int = -1
+            if (
+                0 <= m_start < len(rebuilt_str)
+                and rebuilt_str[m_start : m_start + len(token_str)].lower() == token_str.lower()
+            ):
+                target_idx = m_start
+            else:
+                pos = rebuilt_str.lower().find(token_str.lower(), search_cursor)
                 if pos != -1:
-                    if pos <= 1:
-                        found_x0 = sp.bbox.x0
-                    else:
-                        found_x0 = sp.bbox.x0 + (pos / max(1, len(sp_t))) * sp.bbox.width
-                    # Only mark span as consumed if it doesn't contain the next option marker too
-                    rem_after = sp_t[pos + len(token_str) :]
-                    if not INLINE_MULTI_OPTIONS_RE.search(rem_after):
-                        used_span_indices.add(sp_idx)
-                    break
+                    target_idx = pos
+
+            found_x0: Optional[float] = None
+            if 0 <= target_idx < len(collapsed_map):
+                # Advance to first non-space character in the matched marker (e.g. '(' in '(B)')
+                while (
+                    target_idx < len(collapsed_map)
+                    and collapsed_map[target_idx][0].isspace()
+                ):
+                    target_idx += 1
+                if target_idx < len(collapsed_map):
+                    _, hit_sp, char_k = collapsed_map[target_idx]
+                    if hit_sp is not None:
+                        if char_k <= 1 or len(hit_sp.text.strip()) <= 2:
+                            found_x0 = hit_sp.bbox.x0
+                        else:
+                            found_x0 = (
+                                hit_sp.bbox.x0
+                                + (char_k / max(1, len(hit_sp.text))) * hit_sp.bbox.width
+                            )
+                    search_cursor = target_idx + len(token_str)
 
             if found_x0 is None:
                 prop = m.start() / max(1, len(txt))
@@ -691,12 +1148,17 @@ class OptionParser:
         return col_x0_list
 
     def _try_split_inline_options_line_with_columns(
-        self, line: ReconstructedLine, allow_numeric_markers: bool = True
+        self,
+        line: ReconstructedLine,
+        allow_numeric_markers: bool = True,
+        override_col_intervals: Optional[List[Tuple[str, float, float]]] = None,
     ) -> Tuple[List[Tuple[str, ReconstructedLine, bool]], List[Tuple[str, float, float]]]:
         """
         Detect and split a single horizontal line containing multiple options (e.g. `(A)... (B)...`),
         returning both the split option lines and exact marker-`x0` column intervals
         `[(opt_id, col_left, col_right), ...]`.
+        When `override_col_intervals` is provided from the 10pt row-band pre-scanner (e.g. `Q75` where `(C)`
+        sits `7pt` lower on the next line), uses the unified 4-column bounds so `(B)` ends strictly at `(C)`'s `x0`.
         """
         txt = line.text.strip()
         matches = list(INLINE_MULTI_OPTIONS_RE.finditer(txt))
@@ -720,6 +1182,12 @@ class OptionParser:
         col_x0_list = self._resolve_inline_marker_x0_positions(
             line, matches, extracted_markers
         )
+        override_map: Dict[str, Tuple[float, float]] = (
+            {oid: (cl, cr) for oid, cl, cr in override_col_intervals}
+            if override_col_intervals
+            else {}
+        )
+
         results: List[Tuple[str, ReconstructedLine, bool]] = []
         col_intervals: List[Tuple[str, float, float]] = []
 
@@ -732,39 +1200,28 @@ class OptionParser:
             segment_txt = segment_txt.replace("✓", "").replace("✔", "").strip()
 
             c_x0 = col_x0_list[idx]
-            col_left = max(0.0, c_x0 - 4.0)
-            if (idx + 1) < len(col_x0_list):
-                col_right = col_x0_list[idx + 1] - 2.0
+            if opt_id in override_map:
+                col_left, col_right = override_map[opt_id]
             else:
-                col_right = min(508.0, max(line.bbox.x1 + 25.0, c_x0 + 120.0))
+                col_left = max(0.0, c_x0 - 4.0)
+                if (idx + 1) < len(col_x0_list):
+                    col_right = col_x0_list[idx + 1] - 2.0
+                else:
+                    col_right = min(508.0, max(line.bbox.x1 + 25.0, c_x0 + 120.0))
             col_intervals.append((opt_id, col_left, col_right))
 
-            sub_spans: List[RichTextSpan] = []
-            for sp in line.spans:
-                sp_mid_x = (sp.bbox.x0 + sp.bbox.x1) / 2.0
-                if col_left <= sp_mid_x < col_right:
-                    # Strip leading option marker (e.g. "(A)") from the marker span
-                    cleaned_sp_t = re.sub(
-                        rf"^\s*(?:\(\s*{re.escape(opt_id)}\s*\)|{re.escape(opt_id)}[\.\)])\s*",
-                        "",
-                        sp.text,
-                        flags=re.IGNORECASE,
-                    )
-                    if cleaned_sp_t.strip():
-                        sub_spans.append(
-                            RichTextSpan(
-                                text=cleaned_sp_t,
-                                bbox=sp.bbox,
-                                font_name=sp.font_name,
-                                font_size=sp.font_size,
-                                is_bold=sp.is_bold,
-                                is_italic=sp.is_italic,
-                                is_underlined=sp.is_underlined,
-                                is_strikethrough=sp.is_strikethrough,
-                                is_superscript=sp.is_superscript,
-                                is_subscript=sp.is_subscript,
-                            )
-                        )
+            col_raw_spans = [
+                sp
+                for sp in line.spans
+                if sp.text.strip()
+                and col_left <= ((sp.bbox.x0 + sp.bbox.x1) / 2.0) < col_right
+            ]
+            sub_spans = self._strip_leading_option_marker_spans(col_raw_spans, opt_id)
+            if sub_spans and override_map:
+                rebuilt_seg = self.text_extractor._build_line_from_group(sub_spans).text
+                rebuilt_seg = rebuilt_seg.replace("✓", "").replace("✔", "").strip()
+                if rebuilt_seg:
+                    segment_txt = rebuilt_seg
 
             sub_x0 = c_x0
             sub_x1 = (
@@ -791,6 +1248,8 @@ class OptionParser:
                     is_ticked,
                 )
             )
+        if override_col_intervals:
+            col_intervals = list(override_col_intervals)
         return results, col_intervals
 
     def _try_split_inline_options_line(

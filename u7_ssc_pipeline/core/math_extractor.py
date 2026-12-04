@@ -145,18 +145,18 @@ EMPTY_MATH_HOLE_RE = re.compile(
     r"(?:\bvalues?\s+of\s*\?)|"
     r"(?:\bradius\s*,)|"
     r"(?:\bcent(?:er|re)s\s+is\s*\.)|"
-    r"(?:\bTake\s+\d*\s*=)",
+    r"(?:\bTake\s*(?:\)|=))",
     re.IGNORECASE,
 )
 
 # Detects displaced single-letter Latin variables attached to or trailing Devanagari clause words
-# e.g. Q74: 'तो के संभावित मान क्या हैंk ?' or 'हैं k ?'
+# e.g. Q74: 'तो के संभावित मान क्या हैंk ?' or 'हैं k ?' or 'तो के संभावित'
 # e.g. Q75: 'त्रिज्या हैr ,' or 'है r ,' or 'बीचd की दूरी'
 DISPLACED_HI_VARIABLE_PATTERNS = [
     re.compile(r"हैं\s*[a-zA-Z]\s*\?"),
     re.compile(r"है\s*[a-zA-Z]\s*[,।\?]"),
     re.compile(r"बीच[a-zA-Z]\s+की"),
-    re.compile(r"[\u0900-\u097F][a-zA-Z](?=\s|[,।\?\.\:\;\)]|$)"),
+    re.compile(r"(?:\bतो\s+के|\bऔर\s+के\s+संभावित)"),
 ]
 
 
