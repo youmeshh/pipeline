@@ -213,6 +213,84 @@ class MathExtractor:
         return issues
 
     @staticmethod
+    def detect_grid_border_boxes(
+        page_number: int,
+        drawings: List[Dict[str, Any]],
+        page_width: float = 595.9,
+        page_height: float = 842.0,
+    ) -> List[BoundingBox]:
+        """
+        Detect horizontal and vertical table/matrix grid border strokes on `page_number`:
+        - Vertical thin strokes (`0.2 <= clipped_w <= 2.5 and clipped_h >= 6.0`)
+        - Horizontal thin strokes (`0.2 <= clipped_h <= 2.5 and 3.5 <= clipped_w < 180.0`)
+          that either:
+          (a) intersect/touch >= 1 vertical stroke `v`
+              (`(h.x0 - 3.0) <= ((v.x0 + v.x1) / 2.0) <= (h.x1 + 3.0)` AND
+               `(v.y0 - 3.0) <= ((h.y0 + h.y1) / 2.0) <= (v.y1 + 3.0)`), OR
+          (b) form part of >= 2 colinear horizontally abutting strokes on the same `y`
+              (`abs(b1.y0 - b2.y0) <= 1.5` and `abs(b1.x1 - b2.x0) <= 2.0`).
+        Used both to reject matrix cell borders from `fraction_bar_boxes` and to exclude
+        them from `extract_horizontal_underline_boxes_from_drawings` (`Q13`).
+        """
+        v_strokes: List[BoundingBox] = []
+        h_candidates: List[BoundingBox] = []
+
+        for d in drawings or []:
+            rect = d.get("rect")
+            if not rect or len(rect) < 4:
+                continue
+            raw_x0, raw_y0, raw_x1, raw_y1 = (
+                float(rect[0]),
+                float(rect[1]),
+                float(rect[2]),
+                float(rect[3]),
+            )
+            items = d.get("items") or []
+            ops = [
+                str(it[0])
+                for it in items
+                if isinstance(it, (tuple, list)) and len(it) >= 1
+            ]
+            if "l" in ops and "re" not in ops:
+                if abs(raw_y1 - raw_y0) < 0.2:
+                    raw_y1 = raw_y0 + 0.6
+                elif abs(raw_x1 - raw_x0) < 0.2:
+                    raw_x1 = raw_x0 + 0.6
+
+            clipped = PDFLoader.clip_bbox_to_page(
+                (raw_x0, raw_y0, raw_x1, raw_y1),
+                page_width=page_width,
+                page_height=page_height,
+                page_number=page_number,
+            )
+            if clipped is None:
+                continue
+
+            if ("re" in ops or "l" in ops) and (0.2 <= clipped.width <= 2.5) and (clipped.height >= 6.0):
+                v_strokes.append(clipped)
+            elif ("re" in ops or "l" in ops) and (0.2 <= clipped.height <= 2.5) and (3.5 <= clipped.width < 180.0):
+                h_candidates.append(clipped)
+
+        grid_boxes: List[BoundingBox] = list(v_strokes)
+        for h in h_candidates:
+            h_mid_y = (h.y0 + h.y1) / 2.0
+            touches_vertical = any(
+                (h.x0 - 3.0) <= ((v.x0 + v.x1) / 2.0) <= (h.x1 + 3.0)
+                and (v.y0 - 3.0) <= h_mid_y <= (v.y1 + 3.0)
+                for v in v_strokes
+            )
+            is_colinear_abutting = any(
+                other is not h
+                and abs(h.y0 - other.y0) <= 1.5
+                and (abs(h.x1 - other.x0) <= 2.0 or abs(other.x1 - h.x0) <= 2.0)
+                for other in h_candidates
+            )
+            if touches_vertical or is_colinear_abutting:
+                grid_boxes.append(h)
+
+        return grid_boxes
+
+    @staticmethod
     def extract_vector_math_primitives(
         page_number: int,
         drawings: List[Dict[str, Any]],
@@ -226,11 +304,14 @@ class MathExtractor:
           excluding large geometry diagrams `clipped.width >= 80 and clipped.height >= 50`).
           Never discards `'c'` paths when raw unclipped `rect.x1 > page_width` (`Q60`).
         - `fraction_bar_boxes`: Horizontal `'re'` (or thin `'l'`) fraction bars
-          (`0.2 <= clipped.height <= 2.5` and `3.5 <= clipped.width < 180.0`).
+          (`0.2 <= clipped.height <= 2.5` and `3.5 <= clipped.width < 180.0`), excluding
+          any horizontal stroke that touches a vertical stroke or forms colinear abutting
+          table/matrix borders (`Q13`).
         Skips any drawing intersecting `exclude_boxes` (e.g. matrix/table grids).
         """
         radical_boxes: List[BoundingBox] = []
-        fraction_bar_boxes: List[BoundingBox] = []
+        raw_h_candidates: List[BoundingBox] = []
+        v_strokes: List[BoundingBox] = []
         ex_list = exclude_boxes or []
 
         def _overlaps_excluded(box: BoundingBox, margin: float = 2.0) -> bool:
@@ -263,9 +344,12 @@ class MathExtractor:
                 if isinstance(it, (tuple, list)) and len(it) >= 1
             ]
 
-            # Handle thin horizontal 'l' line with 0 raw height
-            if "l" in ops and "re" not in ops and abs(raw_y1 - raw_y0) < 0.2:
-                raw_y1 = raw_y0 + 0.6
+            # Handle thin horizontal or vertical 'l' line with 0 raw height/width
+            if "l" in ops and "re" not in ops:
+                if abs(raw_y1 - raw_y0) < 0.2:
+                    raw_y1 = raw_y0 + 0.6
+                elif abs(raw_x1 - raw_x0) < 0.2:
+                    raw_x1 = raw_x0 + 0.6
 
             clipped = PDFLoader.clip_bbox_to_page(
                 (raw_x0, raw_y0, raw_x1, raw_y1),
@@ -275,6 +359,12 @@ class MathExtractor:
             )
             if clipped is None:
                 continue
+
+            # Collect vertical strokes even before exclude_boxes check so grid intersections are always detected
+            if ("re" in ops or "l" in ops) and (0.2 <= clipped.width <= 2.5) and (clipped.height >= 6.0):
+                v_strokes.append(clipped)
+                continue
+
             if _overlaps_excluded(clipped):
                 continue
 
@@ -283,9 +373,6 @@ class MathExtractor:
                 if clipped.width >= 80.0 and clipped.height >= 50.0:
                     continue
                 if 5.0 <= clipped.height <= 45.0:
-                    # If raw_x1 overflowed page_width (e.g. Q60 raw_x1 ~ 3623..4220pt > 595.9pt),
-                    # bound effective x1 to the local radical glyph width so it stays anchored
-                    # to its owning expression/column without spilling across the page.
                     eff_x1 = clipped.x1
                     if raw_x1 > page_width:
                         eff_x1 = min(
@@ -303,9 +390,28 @@ class MathExtractor:
                     )
                     continue
 
-            # 2. Check for horizontal fraction bar ('re' or thin horizontal 'l')
+            # 2. Check for horizontal fraction bar candidate ('re' or thin horizontal 'l')
             if ("re" in ops or "l" in ops) and (0.2 <= clipped.height <= 2.5) and (3.5 <= clipped.width < 180.0):
-                fraction_bar_boxes.append(clipped)
+                raw_h_candidates.append(clipped)
+
+        # Reject horizontal grid/table border strokes touching vertical strokes or forming colinear abutting rows
+        fraction_bar_boxes: List[BoundingBox] = []
+        for h in raw_h_candidates:
+            h_mid_y = (h.y0 + h.y1) / 2.0
+            touches_vertical = any(
+                (h.x0 - 3.0) <= ((v.x0 + v.x1) / 2.0) <= (h.x1 + 3.0)
+                and (v.y0 - 3.0) <= h_mid_y <= (v.y1 + 3.0)
+                for v in v_strokes
+            )
+            is_colinear_abutting = any(
+                other is not h
+                and abs(h.y0 - other.y0) <= 1.5
+                and (abs(h.x1 - other.x0) <= 2.0 or abs(other.x1 - h.x0) <= 2.0)
+                for other in raw_h_candidates
+            )
+            if touches_vertical or is_colinear_abutting:
+                continue
+            fraction_bar_boxes.append(h)
 
         return radical_boxes, fraction_bar_boxes
 
@@ -668,9 +774,18 @@ class MathExtractor:
                 return True
             if "✓" in st or "✔" in st:
                 return True
-            words = re.findall(r"[A-Za-z]{3,}", st)
-            if any(w.lower() not in allowed_math_words for w in words):
-                return True
+            is_katex_sp = any(
+                kw in sp.font_name.lower()
+                for kw in ("katex", "cmmi", "cmsy", "cmex", "math")
+            )
+            if not is_katex_sp:
+                words_2plus = re.findall(r"[A-Za-z]{2,}", st)
+                if any(w.lower() not in allowed_math_words for w in words_2plus):
+                    return True
+            else:
+                words_3plus = re.findall(r"[A-Za-z]{3,}", st)
+                if any(w.lower() not in allowed_math_words for w in words_3plus):
+                    return True
             return False
 
         consumed_span_ids: set[int] = set()

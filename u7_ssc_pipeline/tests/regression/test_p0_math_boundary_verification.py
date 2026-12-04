@@ -731,6 +731,99 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
         self.assertEqual(len(q70_lines), 1)
         self.assertIn("(6 + 2√2) / √2", q70_lines[0].text)
 
+        # 5. Round-2 Surgical Fixes (Fix 1: Q69 bilingual split with 'cosec', Fix 2: Q69 Opt A '−3/2' dy split, Fix 3: Q13 matrix grid border rejection)
+        # (a) Fix 1: split_bilingual_text separates Q69 English and Hindi lines cleanly despite 'cosec' (5 Latin letters) and ' / '
+        q69_bilingual = (
+            "If tanθ = √3, find the value of (cosec² θ + sec² θ) / (cosec² θ − sec² θ).\n"
+            "यदि tanθ = √3, तो (cosec² θ + sec² θ) / (cosec² θ − sec² θ) का मान ज्ञात कीजिए।"
+        )
+        q69_en, q69_hi = self.text_extractor.split_bilingual_text(q69_bilingual)
+        self.assertIsNotNone(q69_hi)
+        assert q69_hi is not None
+        self.assertNotIn("यदि", q69_en)
+        self.assertIn("यदि tanθ = √3", q69_hi)
+        self.assertIn("(cosec² θ + sec² θ) / (cosec² θ − sec² θ)", q69_hi)
+
+        # (b) Fix 2: _split_katex_span_into_tokens splits '−2' when vertical mid_y shifts by >= 3.5pt so Q69 Opt A collapses to '−3/2'
+        q69_opt_a_raw_dict = {
+            "blocks": [
+                {
+                    "type": 0,
+                    "lines": [
+                        {
+                            "spans": [
+                                {
+                                    "text": "(A)",
+                                    "bbox": (16.5, 730.95, 34.0, 742.05),
+                                    "font": "Helvetica",
+                                    "size": 10.0,
+                                    "flags": 0,
+                                    "chars": [
+                                        {"c": "(", "bbox": (16.5, 730.95, 20.0, 742.05)},
+                                        {"c": "A", "bbox": (20.0, 730.95, 28.0, 742.05)},
+                                        {"c": ")", "bbox": (28.0, 730.95, 34.0, 742.05)},
+                                    ],
+                                },
+                                {
+                                    "text": "3",
+                                    "bbox": (46.28, 724.47, 51.00, 735.57),
+                                    "font": "KaTeX_Main-Regular",
+                                    "size": 7.0,
+                                    "flags": 0,
+                                    "chars": [
+                                        {"c": "3", "bbox": (46.28, 724.47, 51.00, 735.57)},
+                                    ],
+                                },
+                                {
+                                    "text": "−2",
+                                    "bbox": (37.79, 730.95, 51.00, 748.32),
+                                    "font": "KaTeX_Main-Regular",
+                                    "size": 10.0,
+                                    "flags": 0,
+                                    "chars": [
+                                        {"c": "−", "bbox": (37.79, 730.95, 45.15, 742.05)},
+                                        {"c": "2", "bbox": (46.28, 737.22, 51.00, 748.32)},
+                                    ],
+                                },
+                            ]
+                        }
+                    ],
+                }
+            ]
+        }
+        q69_opt_a_spans = self.loader.parse_spans_from_raw_dict(9, q69_opt_a_raw_dict)
+        q69_opt_a_bar = BoundingBox(9, 46.50, 736.00, 51.00, 736.75)
+        q69_opt_a_lines = self.text_extractor.sort_and_group_spans_into_lines(
+            q69_opt_a_spans,
+            fraction_bars=[q69_opt_a_bar],
+            math_extractor=self.math_extractor,
+        )
+        self.assertEqual(len(q69_opt_a_lines), 1)
+        self.assertIn("−3/2", q69_opt_a_lines[0].text)
+        self.assertNotIn("3 / −2", q69_opt_a_lines[0].text)
+
+        # (c) Fix 3: Matrix grid horizontal borders touching vertical strokes never become fraction bars
+        q13_matrix_drawings = [
+            # 3 horizontal cell borders at y=695.5..696.2 abutting each other
+            {"rect": (16.5, 695.5, 30.5, 696.2), "items": [("re", (16.5, 695.5, 30.5, 696.2))]},
+            {"rect": (30.5, 695.5, 44.5, 696.2), "items": [("re", (30.5, 695.5, 44.5, 696.2))]},
+            {"rect": (44.5, 695.5, 58.5, 696.2), "items": [("re", (44.5, 695.5, 58.5, 696.2))]},
+            # Vertical cell borders touching the horizontal borders
+            {"rect": (16.5, 695.5, 17.2, 709.5), "items": [("re", (16.5, 695.5, 17.2, 709.5))]},
+            {"rect": (30.5, 695.5, 31.2, 709.5), "items": [("re", (30.5, 695.5, 31.2, 709.5))]},
+            {"rect": (44.5, 695.5, 45.2, 709.5), "items": [("re", (44.5, 695.5, 45.2, 709.5))]},
+            {"rect": (58.5, 695.5, 59.2, 709.5), "items": [("re", (58.5, 695.5, 59.2, 709.5))]},
+        ]
+        q13_rads, q13_bars = self.math_extractor.extract_vector_math_primitives(
+            page_number=2, drawings=q13_matrix_drawings
+        )
+        self.assertEqual(len(q13_rads), 0)
+        self.assertEqual(len(q13_bars), 0)
+        q13_grid_boxes = self.math_extractor.detect_grid_border_boxes(
+            page_number=2, drawings=q13_matrix_drawings
+        )
+        self.assertEqual(len(q13_grid_boxes), 7)
+
     @unittest.skipUnless(
         PILOT_PDF.exists(),
         f"Real pilot PDF not present at {PILOT_PDF}; skipping local Windows real-PDF regression check.",
@@ -762,8 +855,15 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
             self.assertTrue(q5_opts["C"].is_correct)
             self.assertEqual(v_by_num[5].status, VerificationStatus.VERIFIED)
 
-            # Q13: Genuine visual matrix diagram retains image_url
-            self.assertIsNotNone(q_by_num[13].image_url)
+            # Q13: Genuine visual matrix diagram retains image_url, clean prose stem (no 'wi / 3se' or 'column − ify'), zero underline warnings
+            q13 = q_by_num[13]
+            self.assertIsNotNone(q13.image_url)
+            self.assertNotIn("wi / 3se", q13.text_en)
+            self.assertNotIn("column − ify", q13.text_en)
+            self.assertIn("Identify this pattern", q13.text_en)
+            self.assertFalse(
+                any("underline" in w.lower() for w in v_by_num[13].review_warnings)
+            )
 
             # Q14 & Q53: VERIFIED (no false-positive Hindi variable corruption)
             self.assertEqual(v_by_num[14].status, VerificationStatus.VERIFIED)
@@ -821,13 +921,18 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
             self.assertEqual(q68_opts["B"].text_en, "44 m")
             self.assertIsNone(q68.image_url)
 
-            # Q69: '(cosec² θ + sec² θ) / (cosec² θ − sec² θ)' in stem, is_correct=True on D, image_url is None
+            # Q69: '(cosec² θ + sec² θ) / (cosec² θ − sec² θ)' in stem, text_hi populated, Opt A == '−3/2', is_correct=True on D, VERIFIED
             q69 = q_by_num[69]
             q69_opts = {o.option_id: o for o in q69.options}
             self.assertIn("cosec² θ + sec² θ", q69.text_en)
             self.assertIn("cosec² θ − sec² θ", q69.text_en)
+            self.assertNotIn("यदि", q69.text_en)
+            self.assertIsNotNone(q69.text_hi)
+            self.assertIn("यदि tanθ = √3", q69.text_hi or "")
+            self.assertEqual(q69_opts["A"].text_en, "−3/2")
             self.assertTrue(q69_opts["D"].is_correct)
             self.assertIsNone(q69.image_url)
+            self.assertEqual(v_by_num[69].status, VerificationStatus.VERIFIED)
 
             # Q70: '(6 + 2√2) / √2' in stem, Option A == '2.346', image_url is None
             q70 = q_by_num[70]

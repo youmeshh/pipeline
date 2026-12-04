@@ -624,6 +624,13 @@ class U7SSCPipeline:
             matrix_boxes = [c_box for c_box, is_mat in vector_clusters if is_mat]
 
             # 1b. Extract clipped vector math primitives (Bezier 'c' radicals and candidate 're' fraction bars)
+            # and detect matrix/table grid border strokes so they are excluded from fraction bars and underlines
+            grid_border_boxes = self.math_extractor.detect_grid_border_boxes(
+                page_number=p_num,
+                drawings=drawings,
+                page_width=page_w,
+                page_height=page_h,
+            )
             p_rads, raw_p_bars = self.math_extractor.extract_vector_math_primitives(
                 page_number=p_num,
                 drawings=drawings,
@@ -662,7 +669,7 @@ class U7SSCPipeline:
                         if not is_katex_sp:
                             alpha_words = [
                                 w.lower()
-                                for w in re.findall(r"[A-Za-z]{3,}", sp.text)
+                                for w in re.findall(r"[A-Za-z]{2,}", sp.text)
                             ]
                             if any(w not in allowed_math_words for w in alpha_words):
                                 is_prose_underline = True
@@ -718,7 +725,7 @@ class U7SSCPipeline:
             h_underline_boxes = self.rich_detector.extract_horizontal_underline_boxes_from_drawings(
                 page_number=p_num,
                 drawings=drawings,
-                matrix_or_table_boxes=matrix_boxes + p_bars,
+                matrix_or_table_boxes=matrix_boxes + grid_border_boxes + p_bars,
             )
             if h_underline_boxes:
                 direct_spans = self.rich_detector.detect_vector_underlines_on_spans(

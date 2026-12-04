@@ -499,12 +499,15 @@ class PDFLoader:
     ) -> List[RichTextSpan]:
         """
         Split a multi-token KaTeX span (e.g. `'cosec   +   sec'`, `'2       2'`, `'θ       θ'`,
-        `'(2.7)-(1.3)'`, `'3   3   2'`) into individual token spans at whitespace characters
-        or horizontal inter-character gaps (`>= 1.8pt`), assigning each token its exact per-char bbox.
+        `'(2.7)-(1.3)'`, `'3   3   2'`, or vertically offset `'−2'` on Q69 Opt A) into individual
+        token spans at whitespace characters, horizontal inter-character gaps (`>= 1.8pt`),
+        or vertical midpoint shifts (`abs(c_mid_y - prev_mid_y) >= 3.5pt`), assigning each token
+        its exact per-char bbox.
         """
         tokens: List[List[Dict[str, Any]]] = []
         current: List[Dict[str, Any]] = []
         prev_x1: Optional[float] = None
+        prev_mid_y: Optional[float] = None
 
         for ch_entry in chars:
             c_str = str(ch_entry.get("c", ""))
@@ -515,20 +518,36 @@ class PDFLoader:
                     tokens.append(current)
                     current = []
                 prev_x1 = None
+                prev_mid_y = None
                 continue
 
             c_bbox = ch_entry.get("bbox")
             if c_bbox and len(c_bbox) >= 4:
-                cx0, cx1 = float(c_bbox[0]), float(c_bbox[2])
+                cx0, cy0, cx1, cy1 = (
+                    float(c_bbox[0]),
+                    float(c_bbox[1]),
+                    float(c_bbox[2]),
+                    float(c_bbox[3]),
+                )
             else:
-                cx0, cx1 = parent_span.bbox.x0, parent_span.bbox.x1
+                cx0, cy0, cx1, cy1 = (
+                    parent_span.bbox.x0,
+                    parent_span.bbox.y0,
+                    parent_span.bbox.x1,
+                    parent_span.bbox.y1,
+                )
+            c_mid_y = (cy0 + cy1) / 2.0
 
-            if current and prev_x1 is not None and (cx0 - prev_x1) >= 1.8:
+            if current and (
+                (prev_x1 is not None and (cx0 - prev_x1) >= 1.8)
+                or (prev_mid_y is not None and abs(c_mid_y - prev_mid_y) >= 3.5)
+            ):
                 tokens.append(current)
                 current = []
 
             current.append(ch_entry)
             prev_x1 = cx1
+            prev_mid_y = c_mid_y
 
         if current:
             tokens.append(current)

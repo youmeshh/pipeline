@@ -521,9 +521,32 @@ class TextExtractor:
             hi_chars = len(DEVANAGARI_CHAR_RE.findall(line))
             has_hi = hi_chars > 0
             has_en = bool(LATIN_CHAR_RE.search(line))
-            has_long_english_word = bool(re.search(r"[A-Za-z]{4,}", line))
+            math_words = {
+                "sin",
+                "cos",
+                "tan",
+                "cot",
+                "sec",
+                "cosec",
+                "csc",
+                "log",
+                "max",
+                "min",
+                "mod",
+            }
+            long_en_words = [
+                w
+                for w in re.findall(r"[A-Za-z]{4,}", line)
+                if w.lower() not in math_words
+            ]
+            has_long_english_word = len(long_en_words) > 0
+            starts_with_hi = bool(DEVANAGARI_CHAR_RE.match(line.lstrip()))
 
-            if has_hi and (not has_en or (hi_chars >= 3 and not has_long_english_word)):
+            if has_hi and (
+                not has_en
+                or (hi_chars >= 3 and not has_long_english_word)
+                or (starts_with_hi and not has_long_english_word)
+            ):
                 hi_lines.append(line)
             elif has_en and not has_hi:
                 en_lines.append(line)
@@ -552,6 +575,7 @@ class TextExtractor:
             return balanced[0], balanced[1]
 
         # 2. Check common SSC bilingual delimiters (" / ", " | ", " || ")
+        # Ignore " / " when it sits inside parentheses (e.g. "(cosec² θ + sec² θ) / (cosec² θ − sec² θ)")
         for delim in (" || ", " | ", " / "):
             if delim in line:
                 segments = [seg.strip() for seg in line.split(delim) if seg.strip()]
@@ -563,7 +587,9 @@ class TextExtractor:
         # 3. Locate transition point where Devanagari script begins, backing up to any
         # enclosing opening parenthesis `(` so `(1080 रुपये)` is never split into `(1080` and `रुपये)`.
         match = DEVANAGARI_CHAR_RE.search(line)
-        if match and match.start() > 1:
+        if match:
+            if match.start() <= 1 or DEVANAGARI_CHAR_RE.match(line.lstrip()):
+                return "", line
             idx = match.start()
             # If Devanagari is preceded by `(1080 ` or `( `, back up to the `(`
             paren_pos = line.rfind("(", 0, idx)
