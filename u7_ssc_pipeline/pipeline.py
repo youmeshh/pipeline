@@ -141,6 +141,24 @@ class U7SSCPipeline:
             sqlite_path=self.config.paths.sqlite_db_path
         )
 
+    def _render_question_crop_for_ai(
+        self, pdf_path: Optional[Path], q: ExtractedQuestion
+    ) -> Optional[bytes]:
+        """Render a high-res PNG crop of `q.question_bbox` for selective Gemini Vision."""
+        if pdf_path is None or q.question_bbox is None:
+            return None
+        try:
+            dpi = self.config.resources.high_res_crop_dpi or 240
+            return self.loader.render_page_region_png_bytes(
+                pdf_path,
+                q.question_bbox.page_number,
+                bbox=q.question_bbox,
+                dpi=dpi,
+            )
+        except Exception as exc:
+            logger.debug("AI crop render skipped for Q%s: %s", q.question_number, exc)
+            return None
+
     def process_extracted_questions(
         self,
         doc_metadata: SourceDocumentMetadata,
@@ -149,6 +167,7 @@ class U7SSCPipeline:
         external_answer_table: Optional[Dict[int, Any]] = None,
         enable_self_correction: bool = True,
         write_outputs: bool = True,
+        source_pdf_path: Optional[Path] = None,
     ) -> PipelineExecutionArtifact:
         """
         Execute AI-First Hybrid routing, answer verification, multi-source verification,
@@ -167,8 +186,17 @@ class U7SSCPipeline:
         routing_decisions: List[QuestionRoutingDecision] = []
 
         for q in questions:
+            crop_bytes: Optional[bytes] = None
+            if self.ai_manager.is_ai_available and source_pdf_path is not None:
+                pre_decision = self.hybrid_router.classify_question_route(
+                    q, page_category=doc_metadata.overall_category
+                )
+                if pre_decision.route_type.value != "EASY_DIGITAL_QUESTION":
+                    crop_bytes = self._render_question_crop_for_ai(source_pdf_path, q)
             enriched_q, decision = self.hybrid_router.route_and_enrich_question(
-                q, page_category=doc_metadata.overall_category
+                q,
+                page_category=doc_metadata.overall_category,
+                crop_png_bytes=crop_bytes,
             )
             routed_questions.append(enriched_q)
             routing_decisions.append(decision)
@@ -182,11 +210,15 @@ class U7SSCPipeline:
                 enable_self_correction
                 and initial_ver.status != VerificationStatus.VERIFIED
             ):
+                sc_crop: Optional[bytes] = None
+                if self.ai_manager.is_ai_available and source_pdf_path is not None:
+                    sc_crop = self._render_question_crop_for_ai(source_pdf_path, q)
                 fixed_q, final_ver, corr_rec = (
                     self.self_correction.attempt_self_correction(
                         question=q,
                         initial_verification=initial_ver,
                         pdf_category=doc_metadata.overall_category.value,
+                        crop_png_bytes=sc_crop,
                     )
                 )
                 corrected_questions.append(fixed_q)
@@ -762,6 +794,7 @@ class U7SSCPipeline:
         page_fraction_bars: Dict[int, List[BoundingBox]] = {}
         page_radical_boxes: Dict[int, List[BoundingBox]] = {}
         page_line_boxes: Dict[int, List[BoundingBox]] = {}
+        page_ocr_confidences: Dict[int, float] = {}
         xref_page_occurrences: Counter[int] = Counter()
         valid_page_count = 0
 
@@ -962,15 +995,23 @@ class U7SSCPipeline:
                 page_radical_boxes[p_num] = list(collapse_meta.get("unconsumed_rads", []))
 
             page_lines = direct_lines
-            if page_cls.category in (
-                PDFCategory.SCANNED,
-                PDFCategory.IMAGE_ONLY,
-                PDFCategory.HYBRID,
-            ) and self.ocr_engine.capabilities.has_any_ocr:
+            needs_page_ocr = (
+                page_cls.category in (PDFCategory.SCANNED, PDFCategory.IMAGE_ONLY)
+                or page_cls.has_corrupted_cmap
+                or (
+                    page_cls.category == PDFCategory.HYBRID
+                    and len(direct_lines) < 3
+                )
+            )
+            if needs_page_ocr and self.ocr_engine.capabilities.has_any_ocr:
                 ocr_dpi = self.config.resources.render_dpi or 200
                 coord_scale = 72.0 / float(ocr_dpi)
                 png_bytes = self.loader.render_page_region_png_bytes(path, p_num, dpi=ocr_dpi)
                 ocr_results = self.ocr_engine.run_ocr_on_png_bytes(png_bytes, p_num)
+                if ocr_results:
+                    page_ocr_confidences[p_num] = sum(
+                        r.confidence for r in ocr_results
+                    ) / len(ocr_results)
                 ocr_reconstructed = [
                     ReconstructedLine(
                         page_number=p_num,
@@ -1082,12 +1123,20 @@ class U7SSCPipeline:
             page_line_boxes=page_line_boxes,
         )
 
+        if page_ocr_confidences:
+            for q in questions:
+                if q.source_page in page_ocr_confidences:
+                    q.ocr_confidence = round(page_ocr_confidences[q.source_page], 4)
+                    if not q.ocr_extracted_text and q.text_en:
+                        q.ocr_extracted_text = q.text_en
+
         artifact = self.process_extracted_questions(
             doc_metadata=doc_meta,
             questions=questions,
             expected_total_questions=expected_total_questions,
             external_answer_table=testbook_answer_table or None,
             write_outputs=True,
+            source_pdf_path=path,
         )
 
         final_job_status = (

@@ -23,6 +23,7 @@ Upgraded to address Defect F (Functional Self-Correction) & Section 5:
 from __future__ import annotations
 
 import copy
+import inspect
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -122,6 +123,7 @@ class SelfCorrectionEngine:
         question: ExtractedQuestion,
         initial_verification: QuestionVerificationResult,
         pdf_category: str = "HYBRID",
+        crop_png_bytes: Optional[bytes] = None,
     ) -> Tuple[ExtractedQuestion, QuestionVerificationResult, CorrectionRecord]:
         """
         Execute bounded self-correction attempts on a question that failed initial verification.
@@ -187,9 +189,15 @@ class SelfCorrectionEngine:
                     )
                 )
             ):
-                ai_candidate = self.ai_assist_callback(
-                    copy.deepcopy(candidate_q), primary_cat
-                )
+                cb_params = len(inspect.signature(self.ai_assist_callback).parameters)
+                if cb_params >= 3:
+                    ai_candidate = self.ai_assist_callback(
+                        copy.deepcopy(candidate_q), primary_cat, crop_png_bytes
+                    )
+                else:
+                    ai_candidate = self.ai_assist_callback(
+                        copy.deepcopy(candidate_q), primary_cat
+                    )
                 if ai_candidate is not None:
                     candidate_q = ai_candidate
                     selected_method = candidate_q.extraction_method.value

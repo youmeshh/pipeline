@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+workspace/
+u7_ssc_pipeline/workspace/
+__pycache__/
+*.pyc
+.pytest_cache/
