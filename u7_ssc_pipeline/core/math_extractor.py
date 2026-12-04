@@ -136,6 +136,13 @@ MATH_DETECTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Detects missing detached KaTeX expression holes (e.g. "loss of \n .", "value of \n is:", "Simplify:\n .")
+EMPTY_MATH_HOLE_RE = re.compile(
+    r"(?:\b(?:loss|gain|profit|value|equal|ratio|rate|simplify|evaluate|find|if)\s*(?:of|to|:)?\s*\n\s*(?:is\b|are\b|[\.\?:,]))|"
+    r"(?:\b(?:of|by|at|is)\s{2,}[\.\?\:])",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class MathExtractionResult:
@@ -156,6 +163,41 @@ class MathExtractor:
     radical bars) and normalizes mathematical expressions into strict Unicode without
     ever simplifying or altering mathematical semantics.
     """
+
+    @staticmethod
+    def has_empty_math_hole(text: str) -> bool:
+        """
+        Return True if `text` exhibits an empty detached-KaTeX math hole such as
+        `"loss of \\n ."`, `"value of \\n is:"`, or `"Simplify:\\n ."`.
+        """
+        if not text:
+            return False
+        return bool(EMPTY_MATH_HOLE_RE.search(text))
+
+    @staticmethod
+    def filter_katex_spans_for_question_band(
+        spans: List[RichTextSpan],
+        q_y0: float,
+        next_q_y0: Optional[float] = None,
+        numerator_top_offset: float = 8.5,
+    ) -> List[RichTextSpan]:
+        """
+        Group KaTeX / math spans belonging to a question vertical band using:
+        `q_y0 - 8.5 <= y < next_q_y0 - 8.5`
+        so fraction numerators sitting ~6-8pt above anchor `y0` are captured and never
+        bleed across adjacent questions.
+        """
+        lower_bound = q_y0 - numerator_top_offset
+        upper_bound = (
+            (next_q_y0 - numerator_top_offset)
+            if next_q_y0 is not None
+            else float("inf")
+        )
+        return [
+            sp
+            for sp in spans
+            if lower_bound <= sp.bbox.y0 < upper_bound
+        ]
 
     def reconstruct_spans_with_math(
         self, spans: List[RichTextSpan]
@@ -249,11 +291,16 @@ class MathExtractor:
         warnings: List[str] = []
         working = text
 
-        # 1. Check for unmapped Private Use Area (PUA) or replacement glyphs
+        # 1. Check for unmapped Private Use Area (PUA) or replacement glyphs or empty math holes
         has_unresolved = bool(PUA_CHAR_RE.search(working))
         if has_unresolved:
             warnings.append(
                 "Unmapped Private Use Area (PUA) or broken glyph detected in mathematical text."
+            )
+        if self.has_empty_math_hole(working):
+            had_detached_katex = True
+            warnings.append(
+                "Detected empty detached-KaTeX expression hole in question stem or option."
             )
 
         # 2. Strip inline/display math dollar wrappers ($...$ or $$...$$) without changing inner expression

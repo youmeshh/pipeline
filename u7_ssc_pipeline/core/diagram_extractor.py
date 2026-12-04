@@ -171,10 +171,11 @@ class DiagramExtractor:
             saved_path: Optional[str] = None
             sha256_digest: Optional[str] = None
 
+            crop_dpi = getattr(self.config.resources, "high_res_crop_dpi", 300) or 300
             if pdf_path is not None and output_dir is not None and pdf_path.exists():
                 output_dir.mkdir(parents=True, exist_ok=True)
                 png_bytes = self.loader.render_page_region_png_bytes(
-                    pdf_path, reg_bbox.page_number, bbox=padded_bbox
+                    pdf_path, reg_bbox.page_number, bbox=padded_bbox, dpi=crop_dpi
                 )
                 sha256_digest = hashlib.sha256(png_bytes).hexdigest()
                 out_file = output_dir / f"{asset_id}.png"
@@ -190,8 +191,8 @@ class DiagramExtractor:
                     asset_type=asset_type,
                     file_path=saved_path,
                     sha256_hash=sha256_digest,
-                    width_px=int(padded_bbox.width * (self.config.resources.render_dpi / 72.0)),
-                    height_px=int(padded_bbox.height * (self.config.resources.render_dpi / 72.0)),
+                    width_px=int(padded_bbox.width * (crop_dpi / 72.0)),
+                    height_px=int(padded_bbox.height * (crop_dpi / 72.0)),
                     target_role=target_role,
                     is_matrix_diagram=is_matrix,
                 )

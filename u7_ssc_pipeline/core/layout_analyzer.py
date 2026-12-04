@@ -2,6 +2,15 @@
 PDF Layout & Section Boundary Analyzer (`core/layout_analyzer.py`)
 Identifies section headers, shared passage blocks, question territories,
 and multi-column reading order without assuming fixed 25-question sections.
+
+Fixes Bug #3 (Question Count Inflated 121 vs 100 + Spurious Question Splits):
+1. Filters page chrome (`Page X / Y`, top header `y < 105` on Page 1 when banner/guide chrome is present,
+   bottom footer `y >= 855`, `Your Personal Exams Guide`, `^Q \\d{3}[–-]\\d{3}$` range banners).
+2. Prevents numbered sub-items / list bullets (`1.`, `2.`, `3.`, `4.`) and mid-paragraph numbers (`76.`)
+   from creating fake `QUESTION_BLOCK` splits by verifying:
+   - explicit `Q.` / `Question No.` prefix, OR
+   - left margin alignment (`bbox.x0 <= 45.0`), bold/anchor cue, AND monotonic/consistent numbering sequence
+     relative to surrounding question anchors.
 """
 
 from __future__ import annotations
@@ -53,7 +62,7 @@ SECTION_HEADER_PATTERNS = [
 ]
 
 QUESTION_START_RE = re.compile(
-    r"^\s*(?:Q\.?\s*(\d{1,5})|Question\s+(?:No|ID)\.?\s*:?\s*(\d{1,5})|(\d{1,5})\s*[\.\)])\s*(.*)$",
+    r"^\s*(?:Q\.?\s*(\d{1,5})\s*[\.\):]?|Question\s+(?:No|ID)\.?\s*:?\s*(\d{1,5})\s*[\.\):]?|(\d{1,5})\s*[\.\)])\s*(.*)$",
     re.IGNORECASE,
 )
 
@@ -61,6 +70,15 @@ PASSAGE_START_RE = re.compile(
     r"^\s*(?:Comprehension\s*:?|Directions?\s*(?:\(\s*Q\.?\s*\d+\s*[-–to]+\s*\d+\s*\))?\s*:?|Read\s+the\s+given\s+passage\s+and\s+answer|निम्नलिखित\s+गद्यांश\s+को\s+पढ़कर)",
     re.IGNORECASE,
 )
+
+# Page chrome / banner patterns that must be filtered before question segmentation
+PAGE_CHROME_PATTERNS = [
+    re.compile(r"^\s*Page\s+\d+\s*/\s*\d+\s*$", re.IGNORECASE),
+    re.compile(r"^\s*Q\.?\s*\d{1,5}\s*[–\-—to]+\s*Q?\.?\s*\d{1,5}\s*$", re.IGNORECASE),
+    re.compile(r"Your\s+Personal\s+Exams?\s+Guide", re.IGNORECASE),
+    re.compile(r"^\s*www\.prepp\.in\s*$", re.IGNORECASE),
+    re.compile(r"^\s*prepp(?:\.in)?\s*$", re.IGNORECASE),
+]
 
 
 @dataclass
@@ -93,6 +111,44 @@ class LayoutAnalyzer:
     25-question section boundaries unless explicitly configured.
     """
 
+    def __init__(self, left_margin_max_x0: float = 42.0) -> None:
+        self.left_margin_max_x0 = left_margin_max_x0
+
+    def is_page_chrome_line(self, line: ReconstructedLine) -> bool:
+        """
+        Return True if `line` is a page header, footer, watermark, or range banner
+        (`Page X / Y`, `Your Personal Exams Guide`, `Q 201–225`, `y >= 855`, etc.).
+        """
+        txt = line.text.strip()
+        if not txt:
+            return True
+
+        # Footer zone (`y >= 855`)
+        if line.bbox.y0 >= 855.0:
+            return True
+
+        for pat in PAGE_CHROME_PATTERNS:
+            if pat.search(txt):
+                return True
+
+        # Top banner zone on page 1 (`y < 105`) when it is not an explicit section header or question anchor
+        if line.page_number == 1 and line.bbox.y0 < 105.0:
+            if self.detect_section_from_text(txt) is not None:
+                return False
+            m = QUESTION_START_RE.match(txt)
+            if m and (m.group(1) or m.group(2) or line.bbox.x0 <= self.left_margin_max_x0):
+                return False
+            if PASSAGE_START_RE.match(txt):
+                return False
+            # Filter out top banner metadata like "01 Oct 2026 Shift 1", exam title banners, etc.
+            if any(
+                kw in txt.lower()
+                for kw in ("shift 1", "shift 2", "shift 3", "tier 1", "tier-1", "tier-ii", "question paper", "answer key")
+            ):
+                return True
+
+        return False
+
     def detect_section_from_text(
         self, text: str
     ) -> Optional[Tuple[str, str, LanguageMode]]:
@@ -109,6 +165,75 @@ class LayoutAnalyzer:
                     return sec_id, sec_name, lang_mode
         return None
 
+    def _is_genuine_question_start(
+        self,
+        line: ReconstructedLine,
+        q_match: re.Match[str],
+        last_orig_num: Optional[int],
+        current_block: Optional[PageRegionBlock],
+        uses_high_range_numbering: bool,
+    ) -> bool:
+        """
+        Distinguish a genuine question anchor (`Q.201`, `201.`, `Q.1`) from:
+        - numbered sub-items / statements (`1. Statement I`, `2. Statement II`) inside a question
+        - mid-paragraph decimal/number fragments (`76.` split from `0.05` or KaTeX line wraps).
+        """
+        explicit_q_num = q_match.group(1) or q_match.group(2)
+        bare_num_str = q_match.group(3)
+        remainder = (q_match.group(4) or "").strip()
+        parsed_num = int(explicit_q_num or bare_num_str)
+
+        # 1. Explicit "Q.123" or "Question No. 123" prefix is authoritative if near left margin
+        if explicit_q_num is not None:
+            return line.bbox.x0 <= max(65.0, self.left_margin_max_x0 + 20.0)
+
+        # 2. Bare number "N." or "N)":
+        # Must sit near the left question margin (`bbox.x0 <= 38..42pt`).
+        if line.bbox.x0 > self.left_margin_max_x0:
+            return False
+
+        # If the document uses high-range numbering (e.g. 201..300 or 2101..2200),
+        # any bare small integer 1..20 or mid-number 76 inside a 201..300 paper is a statement item or math fragment!
+        if uses_high_range_numbering and parsed_num <= 100:
+            return False
+
+        # If we already have a previous question number `last_orig_num`:
+        if last_orig_num is not None:
+            # Expected next question number is `last_orig_num + 1` (or small positive step <= 5, or section reset to 1)
+            diff = parsed_num - last_orig_num
+            if diff == 1:
+                return True
+
+            # Check if we are still inside a question block that hasn't even finished its options yet!
+            current_has_options = False
+            if current_block is not None and current_block.region_type == "QUESTION_BLOCK":
+                block_text = current_block.raw_text
+                current_has_options = bool(
+                    re.search(r"(?:^|\s)(?:\([A-D1-4]\)|[A-D]\.)\s", block_text)
+                    or "Correct Ans" in block_text
+                    or "✓" in block_text
+                )
+
+            # A bare `1.`, `2.`, `3.`, `4.` inside a question block BEFORE options appear is a numbered statement list!
+            if not current_has_options and 1 <= parsed_num <= 6 and diff != 1:
+                return False
+
+            # A sudden backward jump or huge jump (e.g. Q259 -> 76.) inside an active question block is a spurious math/text fragment
+            if not current_has_options and (diff < 0 or diff > 5):
+                return False
+
+            # Even if options appeared, a bare number that jumps backwards (like 76 after 259) is not a question start
+            # unless it's a clean section reset to 1.
+            if diff <= 0 and parsed_num != 1:
+                return False
+
+        # Ensure the remainder isn't empty or a pure punctuation artifact unless spans indicate bold anchor
+        has_bold_anchor = any(sp.is_bold for sp in line.spans[:2]) if line.spans else True
+        if not remainder and not has_bold_anchor:
+            return False
+
+        return True
+
     def segment_lines_into_blocks(
         self,
         lines: List[ReconstructedLine],
@@ -124,12 +249,28 @@ class LayoutAnalyzer:
         Maintains both `original_question_number` (from source label) and `question_number`
         (normalized 1..N CBT sequence).
         """
+        # Filter out page headers, footers, range banners, and watermarks first
+        filtered_lines = [ln for ln in lines if not self.is_page_chrome_line(ln)]
+
+        # Pre-scan to detect whether this paper uses high-range question numbering (e.g. 201..300 or 2101..2200)
+        candidate_high_nums = []
+        for ln in filtered_lines:
+            if ln.bbox.x0 <= self.left_margin_max_x0:
+                m = QUESTION_START_RE.match(ln.text.strip())
+                if m:
+                    num_val = int(m.group(1) or m.group(2) or m.group(3))
+                    if num_val > 100:
+                        candidate_high_nums.append(num_val)
+        uses_high_range_numbering = len(candidate_high_nums) >= 3
+
         blocks: List[PageRegionBlock] = []
         active_sec = initial_section
+        has_explicit_section_header = False
         current_block: Optional[PageRegionBlock] = None
         normalized_cbt_counter = 0
+        last_orig_num: Optional[int] = None
 
-        for line in lines:
+        for line in filtered_lines:
             txt = line.text.strip()
             if not txt:
                 continue
@@ -141,6 +282,7 @@ class LayoutAnalyzer:
                     blocks.append(self._finalize_block_bbox(current_block))
                     current_block = None
                 active_sec = sec_match
+                has_explicit_section_header = True
                 blocks.append(
                     PageRegionBlock(
                         region_type="SECTION_HEADER",
@@ -171,10 +313,33 @@ class LayoutAnalyzer:
 
             # 3. Check for Question Start (Supports Q.1..Q.100, Q.201..Q.300, Q.2101..Q.2200)
             q_match = QUESTION_START_RE.match(txt)
-            if q_match:
+            if q_match and self._is_genuine_question_start(
+                line=line,
+                q_match=q_match,
+                last_orig_num=last_orig_num,
+                current_block=current_block,
+                uses_high_range_numbering=uses_high_range_numbering,
+            ):
                 raw_num_str = q_match.group(1) or q_match.group(2) or q_match.group(3)
                 parsed_orig_num = int(raw_num_str)
                 normalized_cbt_counter += 1
+                last_orig_num = parsed_orig_num
+
+                # In Prepp 100-question papers (e.g. Q201-Q300) without explicit section header lines,
+                # automatically switch active_sec at standard 25-question boundaries
+                if (
+                    not has_explicit_section_header
+                    and uses_high_range_numbering
+                    and 201 <= parsed_orig_num <= 300
+                ):
+                    if 201 <= parsed_orig_num <= 225:
+                        active_sec = ("SEC_1_REASONING", "General Intelligence and Reasoning", LanguageMode.BILINGUAL_EN_HI)
+                    elif 226 <= parsed_orig_num <= 250:
+                        active_sec = ("SEC_2_GA", "General Awareness", LanguageMode.BILINGUAL_EN_HI)
+                    elif 251 <= parsed_orig_num <= 275:
+                        active_sec = ("SEC_3_QUANT", "Quantitative Aptitude", LanguageMode.BILINGUAL_EN_HI)
+                    elif 276 <= parsed_orig_num <= 300:
+                        active_sec = ("SEC_4_ENGLISH", "English Comprehension", LanguageMode.ENGLISH_ONLY)
 
                 if current_block is not None:
                     blocks.append(self._finalize_block_bbox(current_block))

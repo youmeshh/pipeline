@@ -270,13 +270,20 @@ class PathConfig:
 class SchemaAdapterConfig:
     """
     Configurable mapping for U7 Academy's authoritative FullTest.js backend schema
-    and Flutter FormattedText widget.
-    Note: Until Antigravity inspects the local FullTest.js and Flutter source files on
-    the user's Windows system, `backend_schema_verified` defaults to False (PENDING_LOCAL_INTEGRATION).
+    (`src/models/FullTest.js`) and Flutter FormattedText widget (`lib/widget/formatted_text.dart`).
+    - Flutter FormattedText supports ONLY `**bold**`, `__underline__`, and `~~strike~~`
+      (`_delimiters = ['**', '__', '~~']`; `___+` = literal blank).
+    - FullTest.js fields:
+      • Option: `{ _id, text (max 1000), textHi (max 1000, default null), imageUrl (default null), isCorrect }`
+      • Question: `{ _id, text (max 20000), textHi (max 20000, default null), imageUrl, section, sectionHi, type ('single'|'multiple'), options, explanation (max 5000), explanationHi (max 5000, default null), explanationImageUrl, order }`
+      • Section metadata (`sections[]`, NO nested `questions`): `{ name, nameHi, order, durationMinutes, totalQuestions }`
     """
 
     backend_schema_verified: bool = field(
         default_factory=lambda: _env_bool("U7_BACKEND_SCHEMA_VERIFIED", False)
+    )
+    export_fulltest_schema_fields: bool = field(
+        default_factory=lambda: _env_bool("U7_EXPORT_FULLTEST_SCHEMA", True)
     )
     root_questions_key: str = "questions"
     root_sections_key: str = "sections"
@@ -295,6 +302,7 @@ class SchemaAdapterConfig:
     option_id_field: str = "optionId"
     option_text_en_field: str = "text"
     option_text_hi_field: str = "textHi"
+    option_image_url_field: str = "imageUrl"
     option_is_correct_field: str = "isCorrect"
     is_visual_field: str = "isVisual"
     svg_question_field: str = "svgQuestion"
@@ -302,18 +310,19 @@ class SchemaAdapterConfig:
     diagram_refs_field: str = "diagramReferences"
     explanation_en_field: str = "explanation"
     explanation_hi_field: str = "explanationHi"
+    explanation_image_url_field: str = "explanationImageUrl"
     traceability_field: str = "sourceTrace"
     verification_status_field: str = "verificationStatus"
 
-    # Formatting markers compatible with U7 Flutter FormattedText client.
-    # Supports "bracket" ([bold:text], [underline:text], /text/) or "delimiter" (**text**, __text__, /text/)
+    # Formatting markers compatible with U7 Flutter FormattedText (`lib/widget/formatted_text.dart`).
+    # Default is "SYMBOL_DELIMITED" (**text**, __text__, ~~text~~).
     flutter_format_style: str = field(
-        default_factory=lambda: os.environ.get("U7_FLUTTER_FORMAT_STYLE", "bracket")
+        default_factory=lambda: os.environ.get("U7_FLUTTER_FORMAT_STYLE", "SYMBOL_DELIMITED")
     )
-    flutter_bold_marker: str = "bold"
-    flutter_underline_marker: str = "underline"
-    flutter_strike_prefix: str = "/"
-    flutter_strike_suffix: str = "/"
+    flutter_bold_marker: str = "**"
+    flutter_underline_marker: str = "__"
+    flutter_strike_prefix: str = "~~"
+    flutter_strike_suffix: str = "~~"
 
 
 @dataclass

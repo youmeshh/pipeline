@@ -1,13 +1,14 @@
 """
 Question Block Parser (`core/question_parser.py`)
 Coordinates stem extraction, option parsing, passage linking, math normalization,
-visual diagram binding, and language governance for each segmented question block.
+visual diagram binding, rich-text span formatting (`**bold**`, `__underline__`, `~~strike~~`),
+and language governance for each segmented question block.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional
 
 from config import PipelineConfig
 from core.layout_analyzer import QUESTION_START_RE, PageRegionBlock
@@ -22,6 +23,7 @@ from models.extracted_question import (
     ExtractedQuestion,
     ExtractionMethod,
     LanguageMode,
+    RichTextSpan,
 )
 
 VISUAL_KEYWORDS_RE = re.compile(
@@ -36,14 +38,16 @@ class QuestionParser:
     """
     Transforms segmented `PageRegionBlock` objects into rich `ExtractedQuestion`
     instances with complete source coordinates, bilingual separation, math normalization,
-    and passage linkage.
+    rich-text marker preservation, and passage linkage.
     """
 
     def __init__(self, config: Optional[PipelineConfig] = None) -> None:
         self.config = config or PipelineConfig()
         self.text_extractor = TextExtractor()
         self.math_extractor = MathExtractor()
-        self.rich_detector = RichTextDetector()
+        self.rich_detector = RichTextDetector(
+            flutter_format_style=self.config.schema_adapter.flutter_format_style
+        )
         self.option_parser = OptionParser(self.text_extractor, self.math_extractor)
         self.passage_parser = PassageParser(self.text_extractor, self.rich_detector)
         self.sanitizer = SanitizerFormatter(self.config)
@@ -87,6 +91,41 @@ class QuestionParser:
 
         return questions
 
+    def _strip_question_number_from_first_line_spans(
+        self, spans: List[RichTextSpan]
+    ) -> List[RichTextSpan]:
+        """
+        Remove the leading question number prefix (e.g. `Q.201 `, `201. `, `Q.1 `) from
+        the first line's spans so bold question numbers don't inject `**201.**` into `text_en`.
+        """
+        if not spans:
+            return []
+        result: List[RichTextSpan] = []
+        stripped_prefix = False
+        for sp in spans:
+            if not stripped_prefix:
+                m = QUESTION_START_RE.match(sp.text)
+                if m:
+                    rem = (m.group(4) or "").strip()
+                    stripped_prefix = True
+                    if rem:
+                        new_sp = RichTextSpan(
+                            text=rem,
+                            bbox=sp.bbox,
+                            font_name=sp.font_name,
+                            font_size=sp.font_size,
+                            is_bold=sp.is_bold,
+                            is_italic=sp.is_italic,
+                            is_underlined=sp.is_underlined,
+                            is_strikethrough=sp.is_strikethrough,
+                            is_superscript=sp.is_superscript,
+                            is_subscript=sp.is_subscript,
+                        )
+                        result.append(new_sp)
+                    continue
+            result.append(sp)
+        return result
+
     def parse_single_question_block(
         self,
         block: PageRegionBlock,
@@ -99,23 +138,23 @@ class QuestionParser:
         """Parse a single `QUESTION_BLOCK` into a validated `ExtractedQuestion`."""
         force_en = block.language_mode == LanguageMode.ENGLISH_ONLY or (
             self.config.quality.strict_hindi_null_for_english_section
-            and 76 <= question_number <= 100
             and block.section_id == "SEC_4_ENGLISH"
         )
 
-        # Strip leading "Q.1 " or "1. " from the first line of the stem
+        # Strip leading "Q.1 " or "201. " from the first line of the stem and its spans
         cleaned_lines: List[ReconstructedLine] = []
         for idx, ln in enumerate(block.lines):
             if idx == 0:
                 m = QUESTION_START_RE.match(ln.text)
                 stripped_first = m.group(4).strip() if m else ln.text.strip()
-                if stripped_first:
+                cleaned_spans = self._strip_question_number_from_first_line_spans(ln.spans)
+                if stripped_first or cleaned_spans:
                     cleaned_lines.append(
                         ReconstructedLine(
                             page_number=ln.page_number,
                             text=stripped_first,
                             bbox=ln.bbox,
-                            spans=ln.spans,
+                            spans=cleaned_spans,
                         )
                     )
             else:
@@ -129,32 +168,50 @@ class QuestionParser:
             )
         )
 
-        # Reconstruct math and rich text markers from spans if available
+        # Reconstruct math and rich text markers from spans if available (Bug #7 fix:
+        # preserve the formatted text with `**bold**` and `__underline__` markers in `stem_lines`!)
         all_stem_spans = [sp for ln in stem_lines for sp in ln.spans]
         had_detached_katex = False
         rich_markers: List[str] = []
 
-        if all_stem_spans:
-            _, had_detached_katex = self.math_extractor.reconstruct_spans_with_math(
-                all_stem_spans
-            )
-            _, rich_markers = self.rich_detector.apply_flutter_rich_markers_to_spans(
-                all_stem_spans
-            )
+        formatted_stem_lines: List[str] = []
+        for ln in stem_lines:
+            if ln.spans:
+                _, ln_katex = self.math_extractor.reconstruct_spans_with_math(ln.spans)
+                if ln_katex:
+                    had_detached_katex = True
+                fmt_line, ln_markers = self.rich_detector.apply_flutter_rich_markers_to_spans(
+                    ln.spans
+                )
+                for mk in ln_markers:
+                    if mk not in rich_markers:
+                        rich_markers.append(mk)
+                formatted_stem_lines.append(fmt_line if fmt_line else ln.text)
+            elif ln.text:
+                formatted_stem_lines.append(ln.text)
 
-        raw_stem_combined = "\n".join(ln.text for ln in stem_lines if ln.text).strip()
-        raw_en, raw_hi = self.text_extractor.split_bilingual_text(
-            raw_stem_combined, force_english_only=force_en
+        raw_stem_plain = "\n".join(ln.text for ln in stem_lines if ln.text).strip()
+        raw_stem_formatted = "\n".join(s for s in formatted_stem_lines if s).strip() or raw_stem_plain
+
+        raw_en_plain, raw_hi_plain = self.text_extractor.split_bilingual_text(
+            raw_stem_plain, force_english_only=force_en
+        )
+        fmt_en, fmt_hi = self.text_extractor.split_bilingual_text(
+            raw_stem_formatted, force_english_only=force_en
         )
 
+        # Check for empty math holes (Bug #6: e.g. "loss of \n .", "value of \n is:")
+        if self.math_extractor.has_empty_math_hole(raw_stem_plain):
+            had_detached_katex = True
+
         math_en = self.math_extractor.normalize_math_to_unicode(
-            raw_en, had_detached_katex=had_detached_katex
+            fmt_en or raw_en_plain, had_detached_katex=had_detached_katex
         )
         math_hi = (
             self.math_extractor.normalize_math_to_unicode(
-                raw_hi, had_detached_katex=had_detached_katex
+                fmt_hi or raw_hi_plain or "", had_detached_katex=had_detached_katex
             )
-            if raw_hi is not None and not force_en
+            if (fmt_hi or raw_hi_plain) is not None and not force_en
             else None
         )
 
@@ -167,7 +224,7 @@ class QuestionParser:
             ):
                 bound_passage = active_passage
 
-        is_visual = bool(VISUAL_KEYWORDS_RE.search(raw_stem_combined))
+        is_visual = bool(VISUAL_KEYWORDS_RE.search(raw_stem_plain))
 
         question = ExtractedQuestion(
             question_id=f"{source_sha256[:10]}_Q{question_number:03d}",
@@ -183,11 +240,11 @@ class QuestionParser:
                 if force_en
                 else LanguageMode.BILINGUAL_EN_HI
             ),
-            raw_text_en=raw_en,
+            raw_text_en=raw_en_plain,
             text_en=math_en.normalized_text,
-            raw_text_hi=None if force_en else raw_hi,
+            raw_text_hi=None if force_en else raw_hi_plain,
             text_hi=None if force_en else (math_hi.normalized_text if math_hi else None),
-            native_extracted_text=raw_en,
+            native_extracted_text=raw_en_plain,
             raw_source_lines=list(block.lines),
             passage=bound_passage,
             options=options,

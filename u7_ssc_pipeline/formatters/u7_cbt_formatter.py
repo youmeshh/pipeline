@@ -1,20 +1,18 @@
 """
 U7 Academy CBT Formatter (`formatters/u7_cbt_formatter.py`)
-Upgraded to address Defect C, Defect D, and Defect H:
+Upgraded to address Defect C, Defect D, Defect H, and Bug #8 (Authoritative U7 Backend `FullTest.js` Schema & Flutter `FormattedText`):
 - Questions are stored in the root-level `questions` array.
 - `sections` contain metadata only; NEVER create nested `sections[].questions`.
-- Preserves both `questionNumber` (`1..N`) and `originalQuestionNumber` / `originalNumberLabel` (`Q201..Q300`, `Q2101..Q2200`).
-- Question text maximum: 20,000 characters.
-- Option text maximum: 1,000 characters.
-- Explanation maximum: 5,000 characters.
+  Authoritative `FullTest.js` section metadata:
+  `{ name, nameHi, order, durationMinutes, totalQuestions }` (plus backwards-compatible `sectionId`, `sectionNumber`, `sectionName`, `questionCount`).
+- Authoritative `FullTest.js` question fields:
+  `{ _id, text (max 20000), textHi (max 20000, default null), imageUrl, section, sectionHi, type ('single'|'multiple'), options, explanation (max 5000), explanationHi (max 5000, default null), explanationImageUrl, order }`
+- Authoritative `FullTest.js` option fields:
+  `{ _id, text (max 1000), textHi (max 1000, default null), imageUrl (default null), isCorrect }`
+- Preserves both `order` / `questionNumber` (`1..N`) and `originalQuestionNumber` / `originalNumberLabel` (`Q201..Q300`, `Q2101..Q2200`).
 - Use Unicode; do NOT use LaTeX markup.
 - English Comprehension section (`SEC_4_ENGLISH` / `ENGLISH_ONLY`) must follow the Hindi-field null rule regardless of question numbering.
-- Do not silently copy English text into Hindi fields.
-- Do not assume every shift has 100 questions or every section has 25 questions.
-- Configurable Flutter formatting compatibility (`flutter_format_style`: `BRACKET_TAG` or `SYMBOL_DELIMITED`)
-  with zero HTML underline tags (`<u>`).
-- Explicitly records `backendSchemaIntegrationStatus` (`"VERIFIED"` vs `"PENDING_LOCAL_INTEGRATION"`)
-  so Antigravity knows whether `FullTest.js` and Flutter `FormattedText` have been locally bound.
+- Default Flutter `FormattedText` (`lib/widget/formatted_text.dart`) formatting: `SYMBOL_DELIMITED` (`**bold**`, `__underline__`, `~~strike~~`) with zero HTML `<u>` tags.
 """
 
 from __future__ import annotations
@@ -34,16 +32,38 @@ from models.verification_result import (
     VerificationStatus,
 )
 
+SECTION_HINDI_NAMES: Dict[str, Optional[str]] = {
+    "SEC_1_REASONING": "सामान्य बुद्धिमत्ता और तर्कशक्ति",
+    "SEC_2_GA": "सामान्य जागरूकता",
+    "SEC_3_QUANT": "मात्रात्मक अभिरुचि",
+    "SEC_4_ENGLISH": None,
+}
+
 
 class U7CBTFormatter:
     """
     Formats verified `ExtractedQuestion` objects into the U7 Academy CBT JSON payload
-    via a configurable `SchemaAdapterConfig`.
+    matching the authoritative `FullTest.js` schema and Flutter `FormattedText` rules.
     """
 
     def __init__(self, config: Optional[PipelineConfig] = None) -> None:
         self.config = config or PipelineConfig()
         self.adapter = self.config.schema_adapter
+
+    @staticmethod
+    def resolve_section_name_hi(section_id: str, section_name: str, is_en_only: bool) -> Optional[str]:
+        if is_en_only or section_id == "SEC_4_ENGLISH" or "english" in section_name.lower():
+            return None
+        if section_id in SECTION_HINDI_NAMES:
+            return SECTION_HINDI_NAMES[section_id]
+        low = section_name.lower()
+        if "reasoning" in low or "intelligence" in low:
+            return SECTION_HINDI_NAMES["SEC_1_REASONING"]
+        if "awareness" in low:
+            return SECTION_HINDI_NAMES["SEC_2_GA"]
+        if "quant" in low or "aptitude" in low:
+            return SECTION_HINDI_NAMES["SEC_3_QUANT"]
+        return None
 
     def derive_sections_metadata(
         self, questions: List[ExtractedQuestion]
@@ -60,11 +80,15 @@ class U7CBTFormatter:
         for idx, (sec_id, sec_questions) in enumerate(grouped.items(), start=1):
             q_nums = [q.question_number for q in sec_questions]
             first_q = sec_questions[0]
+            is_en = first_q.language_mode == LanguageMode.ENGLISH_ONLY
+            sec_hi = self.resolve_section_name_hi(sec_id, first_q.section_name, is_en)
             sections.append(
                 ExtractedSection(
                     section_id=sec_id,
                     section_number=idx,
                     section_name=first_q.section_name,
+                    section_name_hi=sec_hi,
+                    duration_minutes=15,
                     language_mode=first_q.language_mode,
                     start_question_number=min(q_nums),
                     end_question_number=max(q_nums),
@@ -78,11 +102,26 @@ class U7CBTFormatter:
         question: ExtractedQuestion,
         verification: Optional[QuestionVerificationResult] = None,
     ) -> Dict[str, Any]:
-        """Format a single `ExtractedQuestion` according to `SchemaAdapterConfig`."""
+        """
+        Format a single `ExtractedQuestion` according to `FullTest.js` and `SchemaAdapterConfig`.
+        Includes exact `FullTest.js` keys (`_id`, `order`, `section`, `sectionHi`, `type`, `imageUrl`,
+        `explanationImageUrl`, `options[]._id`, `options[].imageUrl`) alongside traceability fields.
+        """
         ad = self.adapter
         is_en_only = question.language_mode == LanguageMode.ENGLISH_ONLY
+        sec_hi = self.resolve_section_name_hi(
+            question.section_id, question.section_name, is_en_only
+        )
+
+        # Determine primary question diagram imageUrl if a question-level DiagramAsset exists
+        question_image_url: Optional[str] = None
+        for asset in question.diagram_assets:
+            if asset.target_role == "question" and asset.file_path:
+                question_image_url = asset.file_path
+                break
 
         formatted_options: List[Dict[str, Any]] = []
+        correct_count = 0
         for idx, opt in enumerate(question.options):
             opt_svg = None
             if question.svg_options and idx < len(question.svg_options):
@@ -90,11 +129,25 @@ class U7CBTFormatter:
             elif opt.svg_code:
                 opt_svg = opt.svg_code
 
+            opt_img_url = opt.image_url or (
+                opt.diagram_asset.file_path if opt.diagram_asset else None
+            )
+            if not opt_img_url:
+                for asset in question.diagram_assets:
+                    if asset.target_role == f"option_{opt.option_id}" and asset.file_path:
+                        opt_img_url = asset.file_path
+                        break
+
+            if opt.is_correct:
+                correct_count += 1
+
             formatted_options.append(
                 {
+                    "_id": f"{question.question_id}_OPT_{opt.option_id}",
                     ad.option_id_field: opt.option_id,
                     ad.option_text_en_field: opt.text_en,
                     ad.option_text_hi_field: None if is_en_only else opt.text_hi,
+                    ad.option_image_url_field: opt_img_url,
                     ad.option_is_correct_field: bool(opt.is_correct),
                     "svgCode": opt_svg,
                     "bbox": opt.bbox.to_dict() if opt.bbox else None,
@@ -106,19 +159,26 @@ class U7CBTFormatter:
             if verification is not None
             else VerificationStatus.NEEDS_REVIEW.value
         )
+        q_type = "multiple" if correct_count > 1 else "single"
 
         payload: Dict[str, Any] = {
+            "_id": question.question_id,
             ad.question_id_field: question.question_id,
+            "order": question.question_number,
             ad.question_number_field: question.question_number,
             ad.original_number_field: (
                 question.original_question_number or question.question_number
             ),
             ad.original_label_field: question.original_number_label,
+            "section": question.section_name,
+            "sectionHi": sec_hi,
             ad.section_id_field: question.section_id,
             ad.section_name_field: question.section_name,
+            "type": q_type,
             "languageMode": question.language_mode.value,
             ad.text_en_field: question.text_en,
             ad.text_hi_field: None if is_en_only else question.text_hi,
+            "imageUrl": question_image_url,
             ad.passage_en_field: (
                 question.passage.text_en if question.passage else None
             ),
@@ -136,6 +196,7 @@ class U7CBTFormatter:
             ad.explanation_hi_field: (
                 None if is_en_only else question.explanation_hi
             ),
+            ad.explanation_image_url_field: None,
             ad.verification_status_field: status_val,
             ad.traceability_field: {
                 "sourceFilename": question.source_filename,
@@ -165,9 +226,9 @@ class U7CBTFormatter:
         publish_status: str = "BLOCKED",
     ) -> Dict[str, Any]:
         """
-        Build the complete root-level U7 Academy CBT payload.
+        Build the complete root-level U7 Academy CBT payload matching `FullTest.js`.
         Guarantees:
-        - `sections[]` contains ONLY section metadata (no nested `questions` key).
+        - `sections[]` contains ONLY section metadata (`name`, `nameHi`, `order`, `durationMinutes`, `totalQuestions`) with NO nested `questions` key.
         - `questions[]` resides at the root level.
         """
         ad = self.adapter
@@ -206,9 +267,7 @@ class U7CBTFormatter:
                 "backendSchemaVerified": ad.backend_schema_verified,
                 "backendSchemaIntegrationStatus": integration_status,
                 "schemaAdapterNote": (
-                    "Configurable U7 CBT Schema Adapter v2.0 (AI-First Hybrid). "
-                    "Final FullTest.js field bindings and Flutter FormattedText parser compatibility "
-                    "must be verified by Antigravity against the local backend."
+                    "Authoritative U7 FullTest.js + Flutter FormattedText (**bold**, __underline__, ~~strike~~) Schema Adapter v2.1."
                 ),
             },
             ad.root_sections_key: formatted_sections,

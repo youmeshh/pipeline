@@ -115,6 +115,15 @@ class LocalPipelineDatabase:
             ).fetchone()
             return dict(row) if row else None
 
+    def list_checkpoints(self) -> List[Dict[str, Any]]:
+        """List all persisted PDF checkpoints ordered by most recent update."""
+        with sqlite3.connect(str(self.sqlite_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT * FROM pipeline_checkpoints ORDER BY updated_at DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def record_correction_history(self, record: CorrectionRecord) -> None:
         """Save a self-correction audit record into SQLite for historical learning."""
         with sqlite3.connect(str(self.sqlite_path)) as conn:

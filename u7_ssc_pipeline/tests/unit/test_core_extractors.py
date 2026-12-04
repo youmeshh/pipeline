@@ -191,17 +191,28 @@ class TestCoreExtractors(unittest.TestCase):
         self.assertIn("underline", markers)
         self.assertIn("bold", markers)
         self.assertNotIn("<u>", formatted)
-        self.assertIn("[bold:[underline:RESILIENT]]", formatted)
+        # Default style is now SYMBOL_DELIMITED (**bold**, __underline__, ~~strike~~)
+        self.assertIn("**__RESILIENT__**", formatted)
 
-        # Also test SYMBOL_DELIMITED Flutter style
+        # Also test HTML conversion in SYMBOL_DELIMITED Flutter style
         sym_detector = RichTextDetector(flutter_format_style="SYMBOL_DELIMITED")
         sym_text, sym_markers = sym_detector.convert_html_formatting_to_flutter(
-            "Identify the <u>underlined</u> and <b>bold</b> word."
+            "Identify the <u>underlined</u>, <b>bold</b>, and <s>struck</s> word."
         )
         self.assertIn("__underlined__", sym_text)
         self.assertIn("**bold**", sym_text)
+        self.assertIn("~~struck~~", sym_text)
         self.assertNotIn("<u>", sym_text)
-        self.assertEqual(set(sym_markers), {"underline", "bold"})
+        self.assertEqual(set(sym_markers), {"underline", "bold", "strike"})
+
+        # Also test balanced-parenthesis trailing Hindi extractor (Bug #5)
+        en_1, hi_1 = self.text_extractor.split_bilingual_text("Rs. 1080 (1080 रुपये)")
+        self.assertEqual(en_1, "Rs. 1080")
+        self.assertEqual(hi_1, "1080 रुपये")
+
+        en_2, hi_2 = self.text_extractor.split_bilingual_text("20 (gram) (20 (ग्राम))")
+        self.assertEqual(en_2, "20 (gram)")
+        self.assertEqual(hi_2, "20 (ग्राम)")
 
     def test_non_1_indexed_original_question_numbers_and_5_options(self) -> None:
         """

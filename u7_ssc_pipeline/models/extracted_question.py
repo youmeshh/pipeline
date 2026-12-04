@@ -136,7 +136,7 @@ class DiagramAsset:
 
 @dataclass
 class ExtractedOption:
-    """Single option (A, B, C, or D) with bilingual text, SVG/diagram support, and coordinates."""
+    """Single option (A, B, C, or D) with bilingual text, SVG/diagram/imageUrl support, and coordinates."""
 
     option_id: str  # "A", "B", "C", "D"
     raw_text_en: str
@@ -147,6 +147,7 @@ class ExtractedOption:
     bbox: Optional[BoundingBox] = None
     svg_code: Optional[str] = None
     diagram_asset: Optional[DiagramAsset] = None
+    image_url: Optional[str] = None
     ocr_confidence: Optional[float] = None
     has_math: bool = False
     is_multiline: bool = False
@@ -162,6 +163,7 @@ class ExtractedOption:
             "bbox": self.bbox.to_dict() if self.bbox else None,
             "svg_code": self.svg_code,
             "diagram_asset": self.diagram_asset.to_dict() if self.diagram_asset else None,
+            "image_url": self.image_url or (self.diagram_asset.file_path if self.diagram_asset else None),
             "ocr_confidence": self.ocr_confidence,
             "has_math": self.has_math,
             "is_multiline": self.is_multiline,
@@ -251,12 +253,19 @@ class ExtractedSection:
     start_question_number: int
     end_question_number: int
     question_count: int
+    section_name_hi: Optional[str] = None
+    duration_minutes: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "sectionId": self.section_id,
             "sectionNumber": self.section_number,
             "sectionName": self.section_name,
+            "name": self.section_name,
+            "nameHi": self.section_name_hi,
+            "order": self.section_number,
+            "durationMinutes": self.duration_minutes,
+            "totalQuestions": self.question_count,
             "languageMode": self.language_mode.value,
             "startQuestionNumber": self.start_question_number,
             "endQuestionNumber": self.end_question_number,

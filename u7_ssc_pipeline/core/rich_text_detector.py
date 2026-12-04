@@ -1,21 +1,26 @@
 """
 Rich Formatting Detector (`core/rich_text_detector.py`)
 Addresses the known 01 Oct 2026 Tier-1 Shift 1 regression issue:
-"Formatting detection" & Flutter formatting compatibility.
+"Formatting detection" & Authoritative Flutter `FormattedText` compatibility (Bugs 7 & 8).
 
 Rules enforced:
 - Preserve Bold, Underline, Strike-through, Fill-in-the-blanks, Passages, Multi-line options,
   and Special symbols.
-- Configurable Flutter formatting compatibility (`flutter_format_style`):
-  • "BRACKET_TAG" (default): `[bold:word]`, `[underline:word]`, `/strike/`
-  • "SYMBOL_DELIMITED": `**word**`, `__word__`, `/strike/`
-- NEVER generate HTML underline tags (<u>...</u>) or raw HTML tags.
+- Authoritative Flutter `FormattedText` (`lib/widget/formatted_text.dart`) compatibility:
+  • Default `flutter_format_style = "SYMBOL_DELIMITED"` (`_delimiters = ['**', '__', '~~']`; `___+` = literal blank):
+    - Bold: `**word**`
+    - Underline: `__word__`
+    - Strike-through: `~~word~~`
+  • Legacy/Optional `"BRACKET_TAG"`: `[bold:word]`, `[underline:word]`, `/strike/`
+- Excludes table/matrix border rects when extracting horizontal vector underlines so grid lines
+  never create fake underlines.
+- NEVER generate HTML underline tags (`<u>...</u>`) or raw HTML tags.
 """
 
 from __future__ import annotations
 
 import re
-from typing import List, Tuple
+from typing import Any, Dict, List, Tuple
 
 from models.extracted_question import BoundingBox, RichTextSpan
 
@@ -32,8 +37,14 @@ class RichTextDetector:
     converting them into U7 Flutter-compatible markers without HTML tags.
     """
 
-    def __init__(self, flutter_format_style: str = "BRACKET_TAG") -> None:
-        self.flutter_format_style = flutter_format_style
+    def __init__(self, flutter_format_style: str = "SYMBOL_DELIMITED") -> None:
+        style_norm = (flutter_format_style or "SYMBOL_DELIMITED").strip().upper()
+        if style_norm in ("DELIMITER", "SYMBOL_DELIMITED"):
+            self.flutter_format_style = "SYMBOL_DELIMITED"
+        elif style_norm in ("BRACKET", "BRACKET_TAG"):
+            self.flutter_format_style = "BRACKET_TAG"
+        else:
+            self.flutter_format_style = "SYMBOL_DELIMITED"
 
     def _wrap_bold(self, value: str) -> str:
         if self.flutter_format_style == "SYMBOL_DELIMITED":
@@ -45,15 +56,66 @@ class RichTextDetector:
             return f"__{value}__"
         return f"[underline:{value}]"
 
-    @staticmethod
-    def _wrap_strike(value: str) -> str:
+    def _wrap_strike(self, value: str) -> str:
+        if self.flutter_format_style == "SYMBOL_DELIMITED":
+            return f"~~{value}~~"
         return f"/{value}/"
+
+    @staticmethod
+    def extract_horizontal_underline_boxes_from_drawings(
+        page_number: int,
+        drawings: List[Dict[str, Any]],
+        matrix_or_table_boxes: List[BoundingBox] | None = None,
+    ) -> List[BoundingBox]:
+        """
+        Extract candidate horizontal underline / strikethrough segments from PyMuPDF
+        `page.get_drawings()`, explicitly excluding table/matrix grid borders and
+        full-width page rules so matrix cells (e.g. Q213) never trigger fake underlines.
+        """
+        excluded = matrix_or_table_boxes or []
+        h_lines: List[BoundingBox] = []
+
+        for d in drawings:
+            rect = d.get("rect")
+            if not rect or len(rect) != 4:
+                continue
+            x0, y0, x1, y1 = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
+            w = x1 - x0
+            h = y1 - y0
+
+            # Underline/strikethrough stroke is a thin horizontal segment (width 8..280pt, height <= 3.5pt)
+            if w < 8.0 or w > 320.0 or h > 3.5:
+                continue
+
+            # If the drawing is a closed 4-sided rectangle or multi-segment table cell box, skip it
+            items = d.get("items") or []
+            if any(it[0] == "re" and (y1 - y0) > 4.0 for it in items if isinstance(it, (list, tuple)) and it):
+                continue
+
+            candidate = BoundingBox(page_number=page_number, x0=x0, y0=y0, x1=x1, y1=y1)
+
+            # Skip if inside any detected matrix/table diagram bounding box
+            in_matrix = False
+            for mbox in excluded:
+                if (
+                    mbox.page_number == page_number
+                    and candidate.x0 >= mbox.x0 - 4.0
+                    and candidate.x1 <= mbox.x1 + 4.0
+                    and candidate.y0 >= mbox.y0 - 4.0
+                    and candidate.y1 <= mbox.y1 + 4.0
+                ):
+                    in_matrix = True
+                    break
+            if not in_matrix:
+                h_lines.append(candidate)
+
+        return h_lines
 
     def detect_vector_underlines_on_spans(
         self,
         spans: List[RichTextSpan],
         horizontal_lines: List[BoundingBox],
-        y_tolerance: float = 4.0,
+        y_tolerance: float = 4.5,
     ) -> List[RichTextSpan]:
         """
         Many SSC CGL PDFs draw underlines as vector horizontal lines slightly below the
@@ -70,10 +132,11 @@ class RichTextDetector:
             for hline in horizontal_lines:
                 if hline.page_number != sp.bbox.page_number:
                     continue
-                # Check horizontal overlap (>= 50% of span width)
+                # Check horizontal overlap (>= 40% of span width or >= 8pt on multi-word span)
                 ox0 = max(sp.bbox.x0, hline.x0)
                 ox1 = min(sp.bbox.x1, hline.x1)
-                if (ox1 - ox0) < max(2.0, sp.bbox.width * 0.45):
+                overlap_w = ox1 - ox0
+                if overlap_w < min(max(2.0, sp.bbox.width * 0.40), max(4.0, hline.width * 0.65)):
                     continue
 
                 hline_y = (hline.y0 + hline.y1) / 2.0
@@ -152,8 +215,9 @@ class RichTextDetector:
         self, text: str
     ) -> Tuple[str, List[str]]:
         """
-        Convert any legacy HTML `<b>`, `<u>`, `<s>`, `<strike>` tags into U7 Flutter
-        compatible formatting markers, ensuring zero HTML underline tags remain.
+        Convert any legacy HTML `<b>`, `<u>`, `<s>`, `<strike>` tags (or bracket tags when
+        operating in SYMBOL_DELIMITED mode) into U7 Flutter `FormattedText` compatible
+        formatting markers, ensuring zero HTML underline tags remain.
         """
         if not text:
             return "", []
@@ -173,15 +237,30 @@ class RichTextDetector:
             detected.append("strike")
             out = HTML_STRIKE_RE.sub(lambda m: self._wrap_strike(m.group(1)), out)
 
+        # If configured for authoritative SYMBOL_DELIMITED (`**`, `__`, `~~`), also upgrade
+        # any legacy `[bold:...]` or `[underline:...]` bracket tags to `**...**` and `__...__`
+        if self.flutter_format_style == "SYMBOL_DELIMITED":
+            if "[underline:" in out:
+                if "underline" not in detected:
+                    detected.append("underline")
+                out = re.sub(r"\[underline:([^\]]+)\]", r"__\1__", out)
+            if "[bold:" in out:
+                if "bold" not in detected:
+                    detected.append("bold")
+                out = re.sub(r"\[bold:([^\]]+)\]", r"**\1**", out)
+
         out, has_blank = self.normalize_fill_in_the_blanks(out)
-        if has_blank:
+        if has_blank and "fill_in_the_blank" not in detected:
             detected.append("fill_in_the_blank")
 
         return out, detected
 
     @staticmethod
     def normalize_fill_in_the_blanks(text: str) -> Tuple[str, bool]:
-        """Standardize variable-length underscore or dot blanks into a clean 5-underscore blank `_____`."""
+        """
+        Standardize variable-length underscore or dot blanks into a clean 5-underscore blank `_____`
+        without corrupting `__underlined__` words.
+        """
         if not FILL_BLANK_RE.search(text):
             return text, False
         normalized = FILL_BLANK_RE.sub("_____", text)

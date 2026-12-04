@@ -251,6 +251,43 @@ export default function App() {
     []
   );
 
+  const [realPdfPath, setRealPdfPath] = useState<string>('');
+
+  const runRealPdfFileExecution = useCallback(
+    async (pdfPathArg: string, generateSampleIfMissing: boolean) => {
+      setDiagnosticLoading(true);
+      setBackendErrorMsg(null);
+      try {
+        const runRes = await fetch('/api/pipeline/process-pdf', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pdfPath: pdfPathArg.trim(),
+            generateSampleIfMissing,
+          }),
+        });
+        const runData = (await runRes.json()) as DiagnosticRunResponse;
+        if (!runRes.ok || !runData.ok) {
+          throw new Error(
+            runData.error || `process_pdf_file returned HTTP ${runRes.status}`
+          );
+        }
+        setDiagnosticResult(runData);
+        setBackendStatus('ONLINE');
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Unable to execute process_pdf_file (/api/pipeline/process-pdf)';
+        setBackendStatus('ERROR');
+        setBackendErrorMsg(msg);
+      } finally {
+        setDiagnosticLoading(false);
+      }
+    },
+    []
+  );
+
   const runLivePythonQuestionValidator = useCallback(
     async (applySelfCorrection: boolean) => {
       setSandboxPythonLoading(true);
@@ -921,10 +958,40 @@ export default function App() {
               </div>
             </div>
 
+            {/* Real Local PDF Execution Bar (`POST /api/pipeline/process-pdf`) */}
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center gap-3">
+              <div className="text-xs font-semibold text-slate-700 whitespace-nowrap">
+                Real PDF File Runner (process_pdf_file):
+              </div>
+              <input
+                type="text"
+                value={realPdfPath}
+                onChange={(e) => setRealPdfPath(e.target.value)}
+                placeholder="D:\SSC_PYQ_PDFs\SSC_CGL\shift.pdf"
+                className="flex-1 px-3 py-1.5 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-800"
+              />
+              <button
+                type="button"
+                disabled={diagnosticLoading}
+                onClick={() => void runRealPdfFileExecution(realPdfPath, false)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5" />
+                Process Local PDF Path
+              </button>
+              <button
+                type="button"
+                disabled={diagnosticLoading}
+                onClick={() => void runRealPdfFileExecution('', true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Run Real PyMuPDF Sample PDF
+              </button>
+            </div>
+
             {diagnosticLoading && (
               <div className="p-4 bg-slate-100 border border-slate-200 rounded-lg text-xs font-mono text-slate-700">
-                Executing python3 u7_ssc_pipeline/pipeline.py
-                --run-diagnostic-fixture --fixture-size {fixtureSize}...
+                Executing Python pipeline on backend...
               </div>
             )}
 

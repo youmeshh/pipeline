@@ -1,6 +1,8 @@
 """
 Direct Text & Span Extractor (`core/text_extractor.py`)
-Handles text ordering, baseline grouping, bilingual Hindi/English segmentation,
+Handles text ordering, baseline grouping, horizontal row clustering (to eliminate
+slight vertical jitter on option rows), bilingual Hindi/English segmentation
+(including balanced-parenthesis trailing Hindi extraction for nested parens),
 and deduplication between text and visual layers for Hybrid PDFs.
 """
 
@@ -8,7 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from models.extracted_question import BoundingBox, RichTextSpan
 
@@ -49,49 +51,92 @@ class TextExtractor:
         """
         Group spans by baseline vertical proximity (`line_y_tolerance`) and sort
         left-to-right (`x0`), merging superscripts/subscripts onto their parent line.
+        Also clusters spans with slight vertical jitter (`|y0 - y0| <= 3.5pt`) on the
+        same row so `(B)` at `y=141.0` and `(A)` at `y=141.3` sort left-to-right (`A` before `B`).
         """
         if not spans:
             return []
 
-        # Sort primarily by vertical midpoint, secondarily by x0
-        sorted_spans = sorted(
-            spans,
-            key=lambda s: (
-                s.bbox.page_number,
-                round((s.bbox.y0 + s.bbox.y1) / 2.0, 1),
-                s.bbox.x0,
-            ),
+        valid_spans = [
+            s for s in spans if s.text.strip() or s.text == " "
+        ]
+        if not valid_spans:
+            return []
+
+        # Separate normal baseline spans from detached KaTeX / superscripts so we can
+        # establish clean row clusters first, then bind superscripts/KaTeX to their parent row.
+        sorted_by_y = sorted(
+            valid_spans,
+            key=lambda s: (s.bbox.page_number, s.bbox.y0, s.bbox.x0),
         )
 
-        lines: List[ReconstructedLine] = []
-        current_group: List[RichTextSpan] = []
-        current_mid_y: Optional[float] = None
-        current_page: Optional[int] = None
-
-        for sp in sorted_spans:
-            if not sp.text.strip() and sp.text != " ":
-                continue
+        row_clusters: List[List[RichTextSpan]] = []
+        for sp in sorted_by_y:
             mid_y = (sp.bbox.y0 + sp.bbox.y1) / 2.0
-            # Allow slightly larger vertical offset for superscripts/subscripts
-            tol = self.line_y_tolerance * (1.8 if (sp.is_superscript or sp.is_subscript) else 1.0)
+            is_katex = any(
+                kw in sp.font_name.lower()
+                for kw in ("katex", "cmmi", "cmsy", "cmex", "math")
+            )
+            tol = self.line_y_tolerance * (
+                2.4 if (sp.is_superscript or sp.is_subscript or is_katex) else 1.0
+            )
+
+            placed = False
+            for cluster in reversed(row_clusters[-6:]):
+                if cluster[0].bbox.page_number != sp.bbox.page_number:
+                    continue
+                cluster_y0 = sum(c.bbox.y0 for c in cluster) / len(cluster)
+                cluster_mid_y = sum((c.bbox.y0 + c.bbox.y1) / 2.0 for c in cluster) / len(cluster)
+                if (
+                    abs(sp.bbox.y0 - cluster_y0) <= self.line_y_tolerance
+                    or abs(mid_y - cluster_mid_y) <= tol
+                ):
+                    cluster.append(sp)
+                    placed = True
+                    break
+
+            if not placed:
+                row_clusters.append([sp])
+
+        lines: List[ReconstructedLine] = [
+            self._build_line_from_group(cluster) for cluster in row_clusters if cluster
+        ]
+        return self.cluster_and_order_lines_by_row(lines, y_tolerance=self.line_y_tolerance)
+
+    def cluster_and_order_lines_by_row(
+        self,
+        lines: List[ReconstructedLine],
+        y_tolerance: float = 3.5,
+    ) -> List[ReconstructedLine]:
+        """
+        Cluster reconstructed lines into horizontal rows (`|y0 - row_y0| <= y_tolerance`)
+        and sort lines within the same row strictly left-to-right by `bbox.x0`.
+        Prevents vertical jitter (e.g. `(B)` at `y=141.0` vs `(A)` at `y=141.3`) from
+        placing `(B)` or `Correct Ans` above `(A)`.
+        """
+        if not lines:
+            return []
+
+        by_page_and_y = sorted(
+            lines,
+            key=lambda ln: (ln.page_number, ln.bbox.y0, ln.bbox.x0),
+        )
+        rows: List[List[ReconstructedLine]] = []
+        for ln in by_page_and_y:
             if (
-                current_group
-                and current_page == sp.bbox.page_number
-                and current_mid_y is not None
-                and abs(mid_y - current_mid_y) <= tol
+                rows
+                and rows[-1][0].page_number == ln.page_number
+                and abs(ln.bbox.y0 - rows[-1][0].bbox.y0) <= y_tolerance
             ):
-                current_group.append(sp)
+                rows[-1].append(ln)
             else:
-                if current_group:
-                    lines.append(self._build_line_from_group(current_group))
-                current_group = [sp]
-                current_mid_y = mid_y
-                current_page = sp.bbox.page_number
+                rows.append([ln])
 
-        if current_group:
-            lines.append(self._build_line_from_group(current_group))
-
-        return lines
+        ordered: List[ReconstructedLine] = []
+        for row in rows:
+            row_sorted = sorted(row, key=lambda r: r.bbox.x0)
+            ordered.extend(row_sorted)
+        return ordered
 
     def _build_line_from_group(self, group: List[RichTextSpan]) -> ReconstructedLine:
         ordered = sorted(group, key=lambda s: s.bbox.x0)
@@ -122,13 +167,55 @@ class TextExtractor:
             spans=ordered,
         )
 
+    @staticmethod
+    def extract_trailing_balanced_parenthesis_hindi(
+        text: str,
+    ) -> Optional[Tuple[str, str]]:
+        """
+        Balanced-parenthesis trailing Hindi extractor for strings formatted as:
+        - `Rs. 1080 (1080 रुपये)` -> `("Rs. 1080", "1080 रुपये")`
+        - `20 (gram) (20 (ग्राम))` -> `("20 (gram)", "20 (ग्राम)")`
+        - `Option text (हिंदी (व्याख्या) पाठ)` -> `("Option text", "हिंदी (व्याख्या) पाठ")`
+        Handles nested parentheses cleanly with zero orphan `(` or `)`.
+        """
+        s = text.strip()
+        if not s.endswith(")") or "(" not in s:
+            return None
+
+        depth = 0
+        open_idx = -1
+        for i in range(len(s) - 1, -1, -1):
+            ch = s[i]
+            if ch == ")":
+                depth += 1
+            elif ch == "(":
+                depth -= 1
+                if depth == 0:
+                    open_idx = i
+                    break
+
+        if open_idx <= 0:
+            return None
+
+        inner = s[open_idx + 1 : -1].strip()
+        prefix = s[:open_idx].strip()
+        if not prefix or not inner:
+            return None
+
+        # The trailing balanced parenthesis group must contain Devanagari characters
+        # and the prefix must not contain Devanagari (or must be the English lead).
+        if DEVANAGARI_CHAR_RE.search(inner) and not DEVANAGARI_CHAR_RE.search(prefix):
+            return prefix, inner
+
+        return None
+
     def split_bilingual_text(
         self, raw_block_text: str, force_english_only: bool = False
     ) -> Tuple[str, Optional[str]]:
         """
         Separate an SSC bilingual text block into (english_text, hindi_text).
         Preserves original wording and never translates content automatically.
-        If `force_english_only` is True (e.g., Section 4 English Comprehension Q76-Q100),
+        If `force_english_only` is True (e.g., Section 4 English Comprehension),
         returns `(raw_block_text.strip(), None)`.
         """
         cleaned = raw_block_text.strip()
@@ -142,6 +229,11 @@ class TextExtractor:
             # Pure English block; Hindi is genuinely absent in source
             return cleaned, None
 
+        # Strategy 0: Check if the entire block is `EN text (Hindi translation)` with balanced parentheses
+        balanced = self.extract_trailing_balanced_parenthesis_hindi(cleaned)
+        if balanced is not None:
+            return balanced[0], balanced[1]
+
         # Strategy 1: Explicit line-by-line bilingual separation
         en_lines: List[str] = []
         hi_lines: List[str] = []
@@ -150,6 +242,14 @@ class TextExtractor:
             line = raw_line.strip()
             if not line:
                 continue
+
+            # Check balanced parenthetical Hindi on single line first
+            line_balanced = self.extract_trailing_balanced_parenthesis_hindi(line)
+            if line_balanced is not None:
+                en_lines.append(line_balanced[0])
+                hi_lines.append(line_balanced[1])
+                continue
+
             hi_chars = len(DEVANAGARI_CHAR_RE.findall(line))
             has_hi = hi_chars > 0
             has_en = bool(LATIN_CHAR_RE.search(line))
@@ -178,7 +278,12 @@ class TextExtractor:
 
     def _split_inline_bilingual_line(self, line: str) -> Tuple[str, Optional[str]]:
         """Split a single line that contains both English and Hindi segments."""
-        # Check common SSC bilingual delimiters (" / ", " | ", " || ")
+        # 1. Check balanced trailing parenthesis first: e.g. "Rs. 1080 (1080 रुपये)" or "20 (gram) (20 (ग्राम))"
+        balanced = self.extract_trailing_balanced_parenthesis_hindi(line)
+        if balanced is not None:
+            return balanced[0], balanced[1]
+
+        # 2. Check common SSC bilingual delimiters (" / ", " | ", " || ")
         for delim in (" || ", " | ", " / "):
             if delim in line:
                 segments = [seg.strip() for seg in line.split(delim) if seg.strip()]
@@ -187,13 +292,29 @@ class TextExtractor:
                 if en_segs and hi_segs:
                     return " ".join(en_segs), " ".join(hi_segs)
 
-        # Locate transition point where Devanagari script begins
+        # 3. Locate transition point where Devanagari script begins, backing up to any
+        # enclosing opening parenthesis `(` so `(1080 रुपये)` is never split into `(1080` and `रुपये)`.
         match = DEVANAGARI_CHAR_RE.search(line)
-        if match and match.start() > 3:
+        if match and match.start() > 1:
             idx = match.start()
+            # If Devanagari is preceded by `(1080 ` or `( `, back up to the `(`
+            paren_pos = line.rfind("(", 0, idx)
+            if paren_pos > 0 and not LATIN_CHAR_RE.search(line[paren_pos:idx]):
+                en_candidate = line[:paren_pos].strip(" -/|")
+                hi_candidate = line[paren_pos:].strip()
+                if hi_candidate.startswith("(") and hi_candidate.endswith(")"):
+                    hi_candidate = hi_candidate[1:-1].strip()
+                if en_candidate:
+                    return en_candidate, hi_candidate
+
             en_candidate = line[:idx].strip(" -/|")
             hi_candidate = line[idx:].strip()
-            if LATIN_CHAR_RE.search(en_candidate):
+            # Clean trailing unmatched closing paren if we split inside parens
+            if en_candidate.endswith("("):
+                en_candidate = en_candidate[:-1].strip()
+                if hi_candidate.endswith(")"):
+                    hi_candidate = hi_candidate[:-1].strip()
+            if LATIN_CHAR_RE.search(en_candidate) or any(ch.isdigit() for ch in en_candidate):
                 return en_candidate, hi_candidate
 
         return line, None

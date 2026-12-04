@@ -108,7 +108,7 @@ class TestEndToEndPipeline(unittest.TestCase):
             self.assertEqual(artifact.questions[0].text_en, "If x² + y² = 25, find x × y when x = 3 and y = 4.")
             self.assertIsNotNone(artifact.questions[0].text_hi)
             self.assertIsNone(artifact.questions[1].text_hi)
-            self.assertIn("[underline:ABUNDANT]", artifact.questions[1].text_en)
+            self.assertIn("__ABUNDANT__", artifact.questions[1].text_en)
 
             # Verify HTML, JSON, CSV reports and CBT JSON were written to disk
             self.assertTrue(Path(artifact.report_paths["html"]).exists())
@@ -121,6 +121,9 @@ class TestEndToEndPipeline(unittest.TestCase):
             self.assertEqual(len(cbt_disk["questions"]), 2)
             self.assertEqual(len(cbt_disk["sections"]), 2)
             self.assertNotIn("questions", cbt_disk["sections"][0])
+            self.assertEqual(cbt_disk["questions"][0]["order"], 1)
+            self.assertEqual(cbt_disk["questions"][0]["type"], "single")
+            self.assertIn("totalQuestions", cbt_disk["sections"][0])
 
 
 if __name__ == "__main__":

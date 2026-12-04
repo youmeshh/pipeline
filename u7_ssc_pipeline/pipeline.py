@@ -11,13 +11,15 @@ Features:
 - AI-First Hybrid Extraction Router (`HybridExtractionRouter`) coordinating Gemini Vision,
   Native PDF extraction, and Local OCR
 - Page-by-page memory-controlled PDF classification (`CORRUPTED_OR_INCOMPLETE`, `NOTICE_OR_NON_EXAM`, etc.)
+- Vector underline detection (`detect_vector_underlines_on_spans`), matrix/diagram clustering (`DiagramExtractor`),
+  repeated watermark XObject filtering (`xref` on >=50% pages), and 300-DPI crop rendering for pure-KaTeX options
 - Checkpointing and safe job resume via SQLite (`LocalPipelineDatabase`)
 - Selective & Primary Google Gemini API integration with SHA-256 response cache, fallback model,
   token/USD cost tracking, and strict offline fallback
 - Autonomous Self-Correction Engine with real re-extraction from `raw_source_lines`
 - 9-Layer Zero-Tolerance Quality Gate (`READY` vs `BLOCKED`) supporting dynamic question counts
   and non-1-indexed original numbering (`Q201..Q300`, `Q2101..Q2200`)
-- Configurable U7 CBT JSON formatting (`FullTest.js` schema adapter)
+- Authoritative U7 `FullTest.js` + Flutter `FormattedText` (`**bold**`, `__underline__`, `~~strike~~`) JSON formatting
 - Side-by-side HTML, JSON, and CSV verification reports
 """
 
@@ -25,11 +27,13 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ai.ai_manager import AIManager
 from config import PipelineConfig, configure_structured_logger
@@ -56,10 +60,12 @@ from models.extracted_question import (
     AnswerEvidence,
     AnswerSourceType,
     BoundingBox,
+    DiagramAsset,
     ExtractedOption,
     ExtractedQuestion,
     ExtractionMethod,
     LanguageMode,
+    RichTextSpan,
 )
 from models.pipeline_status import (
     CheckpointState,
@@ -266,6 +272,146 @@ class U7SSCPipeline:
             cbt_output_path=cbt_output_path,
         )
 
+    def _bind_page_diagrams_and_katex_crops_to_questions(
+        self,
+        questions: List[ExtractedQuestion],
+        page_candidate_regions: Dict[int, List[Tuple[BoundingBox, str, bool]]],
+        page_katex_spans: Dict[int, List[RichTextSpan]],
+        pdf_path: Path,
+        diagram_output_dir: Path,
+    ) -> None:
+        """
+        Bind extracted page diagrams (vector matrices like Q213 and non-watermark embedded figures)
+        to their matching questions/options, and render 300-DPI cropped images for any
+        pure-KaTeX or vector-math options (`Q255, Q264, Q267, Q275`) where text is empty/partial.
+        """
+        crop_dpi = getattr(self.config.resources, "high_res_crop_dpi", 300) or 300
+
+        # Group questions by page so we know each question's vertical territory `[q_y0 - 8.5, next_q_y0 - 8.5)`
+        questions_by_page: Dict[int, List[ExtractedQuestion]] = {}
+        for q in questions:
+            questions_by_page.setdefault(q.source_page, []).append(q)
+
+        for p_num, page_qs in questions_by_page.items():
+            page_qs.sort(key=lambda item: item.question_bbox.y0 if item.question_bbox else 0.0)
+            candidates = page_candidate_regions.get(p_num, [])
+            katex_spans_on_page = page_katex_spans.get(p_num, [])
+
+            for idx, q in enumerate(page_qs):
+                if not q.question_bbox:
+                    continue
+                q_y0 = q.question_bbox.y0
+                next_q_y0: Optional[float] = (
+                    page_qs[idx + 1].question_bbox.y0
+                    if (idx + 1) < len(page_qs) and page_qs[idx + 1].question_bbox
+                    else None
+                )
+
+                # 1. Group detached KaTeX spans using `q_y0 - 8.5 <= y < next_q_y0 - 8.5` (Bug #6)
+                band_katex = self.math_extractor.filter_katex_spans_for_question_band(
+                    katex_spans_on_page, q_y0=q_y0, next_q_y0=next_q_y0, numerator_top_offset=8.5
+                )
+                if band_katex:
+                    q.has_detached_katex = True
+                    q.has_math_expressions = True
+
+                # 2. Link vector matrix & embedded raster diagrams inside this question band (Bug #7)
+                band_candidates: List[Tuple[BoundingBox, str, bool]] = []
+                upper_y = (next_q_y0 - 4.0) if next_q_y0 is not None else 855.0
+                for reg_bbox, asset_type, is_matrix in candidates:
+                    mid_y = (reg_bbox.y0 + reg_bbox.y1) / 2.0
+                    if (q_y0 - 10.0) <= mid_y <= upper_y:
+                        band_candidates.append((reg_bbox, asset_type, is_matrix))
+
+                opt_bboxes = {
+                    opt.option_id: opt.bbox for opt in q.options if opt.bbox is not None
+                }
+                if band_candidates:
+                    ext_bbox = BoundingBox(
+                        page_number=p_num,
+                        x0=q.question_bbox.x0,
+                        y0=q_y0,
+                        x1=max(q.question_bbox.x1, 550.0),
+                        y1=max(q.question_bbox.y1, upper_y - 4.0),
+                    )
+                    linked_assets = self.diagram_extractor.link_diagrams_to_question(
+                        question_number=q.question_number,
+                        question_bbox=ext_bbox,
+                        option_bboxes=opt_bboxes,
+                        candidate_regions=band_candidates,
+                        output_dir=diagram_output_dir,
+                        pdf_path=pdf_path,
+                    )
+                    if linked_assets:
+                        q.diagram_assets.extend(linked_assets)
+                        q.is_visual = True
+                        for asset in linked_assets:
+                            if asset.target_role.startswith("option_"):
+                                target_oid = asset.target_role.replace("option_", "")
+                                for opt in q.options:
+                                    if opt.option_id == target_oid:
+                                        opt.diagram_asset = asset
+                                        opt.image_url = asset.file_path
+
+                # 3. For any option slot that has empty/partial text or detached KaTeX spans (`Q255, Q264, Q267, Q275`),
+                # render a 300-DPI cropped PNG of that option slot and attach `image_url` so fractions/radicals are never lost (Bug #6).
+                for opt in q.options:
+                    opt_is_empty = not (opt.text_en and opt.text_en.strip())
+                    opt_has_katex = False
+                    if opt.bbox and band_katex:
+                        for ksp in band_katex:
+                            if (
+                                abs(ksp.bbox.y0 - opt.bbox.y0) <= 14.0
+                                and ksp.bbox.x0 >= opt.bbox.x0 - 8.0
+                                and ksp.bbox.x0 <= opt.bbox.x1 + 90.0
+                            ):
+                                opt_has_katex = True
+                                break
+
+                    if (opt_is_empty or opt_has_katex) and opt.bbox and pdf_path.exists():
+                        # Expand option crop box to include the full option slot (e.g. width >= 110pt, height >= 22pt)
+                        slot_bbox = BoundingBox(
+                            page_number=p_num,
+                            x0=max(0.0, opt.bbox.x0 - 4.0),
+                            y0=max(0.0, opt.bbox.y0 - 8.5),
+                            x1=min(590.0, max(opt.bbox.x1 + 12.0, opt.bbox.x0 + 115.0)),
+                            y1=min(840.0, max(opt.bbox.y1 + 8.5, opt.bbox.y0 + 22.0)),
+                        )
+                        try:
+                            diagram_output_dir.mkdir(parents=True, exist_ok=True)
+                            png_bytes = self.loader.render_page_region_png_bytes(
+                                pdf_path, p_num, bbox=slot_bbox, dpi=crop_dpi
+                            )
+                            sha_hex = hashlib.sha256(png_bytes).hexdigest()
+                            asset_id = f"Q{q.question_number:03d}_P{p_num:02d}_option_{opt.option_id}_katex"
+                            out_file = diagram_output_dir / f"{asset_id}.png"
+                            out_file.write_bytes(png_bytes)
+                            opt_asset = DiagramAsset(
+                                asset_id=asset_id,
+                                question_number=q.question_number,
+                                page_number=p_num,
+                                bbox=slot_bbox,
+                                asset_type="vector_region_crop",
+                                file_path=str(out_file),
+                                sha256_hash=sha_hex,
+                                width_px=int(slot_bbox.width * (crop_dpi / 72.0)),
+                                height_px=int(slot_bbox.height * (crop_dpi / 72.0)),
+                                target_role=f"option_{opt.option_id}",
+                                is_matrix_diagram=False,
+                            )
+                            opt.diagram_asset = opt_asset
+                            opt.image_url = str(out_file)
+                            opt.has_math = True
+                            if opt_asset not in q.diagram_assets:
+                                q.diagram_assets.append(opt_asset)
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to render 300-DPI KaTeX option crop for Q%d (%s): %s",
+                                q.question_number,
+                                opt.option_id,
+                                exc,
+                            )
+
     def process_pdf_file(
         self,
         pdf_path: Path | str,
@@ -277,7 +423,8 @@ class U7SSCPipeline:
     ) -> PipelineExecutionArtifact:
         """
         End-to-end execution on a local SSC CGL PDF file page-by-page with memory
-        controls and SQLite checkpointing.
+        controls, vector underline detection, watermark XObject filtering, diagram
+        clustering, pure-KaTeX option crop rendering, and SQLite checkpointing.
         """
         path = Path(pdf_path)
         doc_meta = self.classifier.classify_pdf_file(
@@ -308,6 +455,13 @@ class U7SSCPipeline:
             LanguageMode.BILINGUAL_EN_HI,
         )
 
+        # Track per-page raw drawings, embedded image rects, and KaTeX spans for post-segmentation binding
+        page_vector_clusters: Dict[int, List[Tuple[BoundingBox, bool]]] = {}
+        page_image_bboxes: Dict[int, List[Dict[str, Any]]] = {}
+        page_katex_spans: Dict[int, List[RichTextSpan]] = {}
+        xref_page_occurrences: Counter[int] = Counter()
+        valid_page_count = 0
+
         for page_cls in doc_meta.page_classifications:
             p_num = page_cls.page_number
             if page_cls.category in (
@@ -316,11 +470,49 @@ class U7SSCPipeline:
             ):
                 continue
 
+            valid_page_count += 1
             raw_page = self.loader.extract_page_raw_dict(path, p_num)
+            drawings = raw_page.get("drawings") or []
+            img_bboxes = raw_page.get("image_bboxes") or []
+            page_image_bboxes[p_num] = img_bboxes
 
+            # Count unique page occurrences per XObject xref so we can filter repeated watermarks/logos (>=50% pages)
+            seen_xrefs_on_page = {int(item["xref"]) for item in img_bboxes if "xref" in item}
+            for xr in seen_xrefs_on_page:
+                xref_page_occurrences[xr] += 1
+
+            # 1. Cluster vector drawings to detect matrix grids (e.g. Q213) and vector figures (Bug #7)
+            vector_clusters = self.diagram_extractor.cluster_vector_drawings(
+                page_number=p_num, drawings=drawings
+            )
+            page_vector_clusters[p_num] = vector_clusters
+            matrix_boxes = [c_box for c_box, is_mat in vector_clusters if is_mat]
+
+            # 2. Parse spans (including Prepp Type3 bold detection) and apply vector underline detection
+            #    while excluding matrix/table border rects so grid lines never fake underlines (Bug #7)
             direct_spans = self.loader.parse_spans_from_text_dict(
                 p_num, raw_page.get("text_dict", {})
             )
+            h_underline_boxes = self.rich_detector.extract_horizontal_underline_boxes_from_drawings(
+                page_number=p_num,
+                drawings=drawings,
+                matrix_or_table_boxes=matrix_boxes,
+            )
+            if h_underline_boxes:
+                direct_spans = self.rich_detector.detect_vector_underlines_on_spans(
+                    direct_spans, h_underline_boxes
+                )
+
+            # Record KaTeX / math font spans on this page for band grouping (`q_y0 - 8.5 <= y < next_q_y0 - 8.5`)
+            page_katex_spans[p_num] = [
+                sp
+                for sp in direct_spans
+                if any(
+                    kw in sp.font_name.lower()
+                    for kw in ("katex", "cmmi", "cmsy", "cmex", "math")
+                )
+            ]
+
             direct_lines = self.text_extractor.sort_and_group_spans_into_lines(
                 direct_spans
             )
@@ -361,6 +553,29 @@ class U7SSCPipeline:
             if self.config.resources.enable_gc_per_page:
                 gc.collect()
 
+        # Filter out repeated chrome/watermark XObjects (`xref` appearing on >=50% of pages when total_pages >= 2)
+        watermark_threshold = max(2, (valid_page_count + 1) // 2) if valid_page_count >= 2 else 999999
+        repeated_watermark_xrefs = {
+            xr for xr, count in xref_page_occurrences.items() if count >= watermark_threshold
+        }
+
+        page_candidate_regions: Dict[int, List[Tuple[BoundingBox, str, bool]]] = {}
+        for p_num, v_clusters in page_vector_clusters.items():
+            regions: List[Tuple[BoundingBox, str, bool]] = []
+            for v_box, is_matrix in v_clusters:
+                regions.append((v_box, "vector_region_crop", is_matrix))
+            for img_entry in page_image_bboxes.get(p_num, []):
+                xr = int(img_entry.get("xref", 0))
+                if xr in repeated_watermark_xrefs:
+                    continue
+                raw_b = img_entry.get("bbox")
+                if raw_b and len(raw_b) == 4:
+                    ib = BoundingBox(p_num, float(raw_b[0]), float(raw_b[1]), float(raw_b[2]), float(raw_b[3]))
+                    if ib.width >= 20.0 and ib.height >= 20.0 and ib.y0 >= 50.0 and ib.y1 <= 855.0:
+                        regions.append((ib, "embedded_raster", False))
+            if regions:
+                page_candidate_regions[p_num] = regions
+
         blocks: List[PageRegionBlock] = (
             self.layout_analyzer.segment_lines_into_blocks(
                 all_lines, initial_section=active_sec
@@ -376,6 +591,16 @@ class U7SSCPipeline:
             source_filename=doc_meta.filename,
             source_sha256=doc_meta.sha256_hash,
             extraction_method=primary_method,
+        )
+
+        # Bind vector matrix diagrams, non-watermark embedded images, and 300-DPI KaTeX option crops
+        diagram_dir = self.config.paths.output_cbt_dir / "assets" / Path(doc_meta.filename).stem
+        self._bind_page_diagrams_and_katex_crops_to_questions(
+            questions=questions,
+            page_candidate_regions=page_candidate_regions,
+            page_katex_spans=page_katex_spans,
+            pdf_path=path,
+            diagram_output_dir=diagram_dir,
         )
 
         artifact = self.process_extracted_questions(
@@ -442,14 +667,14 @@ class U7SSCPipeline:
             sec_idx = min(3, ((idx - 1) * 4) // max(1, shift_size))
             sec_id, sec_name, lang_mode = sections[sec_idx]
             page_num = ((idx - 1) // 4) + 1
-            bbox = BoundingBox(page_num, 40.0, 60.0 + (idx % 4) * 140.0, 550.0, 180.0 + (idx % 4) * 140.0)
+            bbox = BoundingBox(page_num, 36.0, 115.0 + (idx % 4) * 140.0, 550.0, 225.0 + (idx % 4) * 140.0)
 
             raw_en = f"In the given series (Q.{orig_num}), find the value of {idx} × 15 + 25 = ?"
             text_en = raw_en
             raw_hi: Optional[str] = f"दी गई श्रृंखला (प्रश्न {orig_num}) में {idx} × 15 + 25 का मान ज्ञात कीजिए।"
             text_hi: Optional[str] = raw_hi
             if lang_mode == LanguageMode.ENGLISH_ONLY:
-                raw_en = f"Select the most appropriate synonym of the [underline:resilient] word in item {orig_num}."
+                raw_en = f"Select the most appropriate synonym of the __resilient__ word in item {orig_num}."
                 text_en = raw_en
                 raw_hi = None
                 text_hi = None
@@ -460,7 +685,14 @@ class U7SSCPipeline:
                 ExtractedOption("C", f"{idx * 15 + 30}", f"{idx * 15 + 30}", f"{idx * 15 + 30}" if lang_mode != LanguageMode.ENGLISH_ONLY else None, f"{idx * 15 + 30}" if lang_mode != LanguageMode.ENGLISH_ONLY else None, False, bbox),
                 ExtractedOption("D", f"{idx * 15 + 45}", f"{idx * 15 + 45}", f"{idx * 15 + 45}" if lang_mode != LanguageMode.ENGLISH_ONLY else None, f"{idx * 15 + 45}" if lang_mode != LanguageMode.ENGLISH_ONLY else None, False, bbox),
             ]
-            raw_lines = [raw_en] + ([raw_hi] if raw_hi else []) + [f"({o.option_id}) {o.raw_text_en}" for o in opts]
+            raw_lines: List[Any] = [
+                ReconstructedLine(page_num, raw_en, bbox),
+            ]
+            if raw_hi:
+                raw_lines.append(ReconstructedLine(page_num, raw_hi, bbox))
+            for o in opts:
+                raw_lines.append(ReconstructedLine(page_num, f"({o.option_id}) {o.raw_text_en}", bbox))
+            raw_lines.append(ReconstructedLine(page_num, "Correct Ans: B", bbox))
             has_katex = False
 
             # Inject real 01 Oct 2026 Tier-1 Shift 1 defects into specific questions so the Python
@@ -471,14 +703,14 @@ class U7SSCPipeline:
                 text_en = raw_en  # Un-normalized LaTeX before self-correction
                 has_katex = True
             elif idx == 3 and shift_size >= 4:
-                # Defect 2: Collapsed multi-line options where initial extraction missed options C and D
+                # Defect 2: Collapsed multi-line options with ReconstructedLine objects in raw_source_lines
                 raw_lines = [
-                    "Which of the following statements is true regarding prism dispersion?",
-                    "प्रिज्म विक्षेपण के संबंध में निम्नलिखित में से कौन सा कथन सत्य है?",
-                    "(A) Violet bends the most / बैंगनी सबसे अधिक मुड़ता है",
-                    "(B) Red has the longest wavelength / लाल रंग की तरंगदैर्ध्य सबसे अधिक होती है",
-                    "(C) Both I and II follow / I और II दोनों अनुसरण करते हैं",
-                    "(D) Neither I nor II follows / न तो I और न ही II अनुसरण करता है",
+                    ReconstructedLine(page_num, "Which of the following statements is true regarding prism dispersion?", bbox),
+                    ReconstructedLine(page_num, "प्रिज्म विक्षेपण के संबंध में निम्नलिखित में से कौन सा कथन सत्य है?", bbox),
+                    ReconstructedLine(page_num, "(A) Violet bends the most (बैंगनी सबसे अधिक मुड़ता है)", bbox),
+                    ReconstructedLine(page_num, "(B) Red has the longest wavelength (लाल रंग की तरंगदैर्ध्य सबसे अधिक होती है)", bbox),
+                    ReconstructedLine(page_num, "(C) Both I and II follow (I और II दोनों अनुसरण करते हैं)", bbox),
+                    ReconstructedLine(page_num, "(D) Neither I nor II follows (न तो I और न ही II अनुसरण करता है) Correct Ans: B", bbox),
                 ]
                 raw_en = "Which of the following statements is true regarding prism dispersion?"
                 text_en = raw_en
@@ -518,7 +750,7 @@ class U7SSCPipeline:
                     question_number=idx,
                     selected_option_ids=["B"],
                     source_type=AnswerSourceType.OFFICIAL_PDF_HIGHLIGHT,
-                    source_reference=f"Page {page_num} Official Green Badge Q.{orig_num}",
+                    source_reference=f"Page {page_num} Official Answer Key Marker Q.{orig_num}",
                     confidence=1.0,
                 ),
                 has_detached_katex=has_katex,
@@ -527,8 +759,6 @@ class U7SSCPipeline:
             )
             questions.append(q_obj)
 
-        # Notice: If self-correction is disabled, we do NOT run HybridExtractionRouter's auto-sanitizer
-        # on the intentionally un-normalized defects so the caller can see the raw initial failures!
         if not enable_self_correction:
             verifications, quality_report = self.quality_gate.evaluate_shift(
                 questions=questions,
@@ -558,8 +788,6 @@ class U7SSCPipeline:
                 "cbtPayload": cbt_payload,
             }
 
-        # When enable_self_correction=True, run initial verification first so SelfCorrectionEngine
-        # captures the genuine before/after audit records for Q2, Q3, and Q_last!
         correction_records: List[CorrectionRecord] = []
         corrected_questions: List[ExtractedQuestion] = []
         routing_decisions: List[QuestionRoutingDecision] = []
@@ -632,10 +860,66 @@ class U7SSCPipeline:
             "cbtPayload": final_cbt,
         }
 
+    def inspect_corpus_inventory(
+        self,
+        source_dir: Optional[Path | str] = None,
+        limit: int = 200,
+    ) -> Dict[str, Any]:
+        """
+        Inspect the local PDF corpus directory (default `config.paths.source_pdf_dir` or
+        `D:\\SSC_PYQ_PDFs\\SSC_CGL\\` when configured on Windows) without processing the 796 PDFs,
+        and correlate discovered files with SQLite checkpoints.
+        """
+        target_dir = Path(source_dir) if source_dir else self.config.paths.source_pdf_dir
+        checkpoints = self.database.list_checkpoints()
+        ckpt_by_name = {c["source_filename"]: c for c in checkpoints}
+
+        if not target_dir.exists():
+            return {
+                "directoryExists": False,
+                "sourceDir": str(target_dir),
+                "totalPdfCount": 0,
+                "totalSizeBytes": 0,
+                "files": [],
+                "checkpoints": checkpoints,
+                "note": (
+                    f"Directory '{target_dir}' not found on this host. "
+                    "On Windows, configure U7_SOURCE_PDF_DIR=D:\\SSC_PYQ_PDFs\\SSC_CGL or pass ?sourceDir=..."
+                ),
+            }
+
+        all_pdfs = sorted(target_dir.rglob("*.pdf"))
+        total_bytes = sum(p.stat().st_size for p in all_pdfs if p.is_file())
+        files_info: List[Dict[str, Any]] = []
+
+        for p in all_pdfs[: max(1, limit)]:
+            st = p.stat()
+            ck = ckpt_by_name.get(p.name)
+            files_info.append(
+                {
+                    "filename": p.name,
+                    "filePath": str(p.resolve()),
+                    "sizeBytes": st.st_size,
+                    "checkpointStatus": ck["status"] if ck else "UNPROCESSED",
+                    "extractedQuestionCount": ck["extracted_question_count"] if ck else None,
+                    "lastUpdated": ck["updated_at"] if ck else None,
+                }
+            )
+
+        return {
+            "directoryExists": True,
+            "sourceDir": str(target_dir.resolve()),
+            "totalPdfCount": len(all_pdfs),
+            "totalSizeBytes": total_bytes,
+            "files": files_info,
+            "checkpoints": checkpoints,
+        }
+
     def diagnostic_environment_summary(self) -> Dict[str, Any]:
         """Return a complete environment and capability diagnostic report for Antigravity."""
         return {
             "python_version": sys.version,
+            "python_executable": sys.executable,
             "target_windows_destination": r"D:\SSC_PYQ_PDFs\pyq_pipeline",
             "config_summary": self.config.summary_dict(),
             "pdf_backends": self.loader.backends,
@@ -658,6 +942,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Run environment, PDF backend, OCR, and Gemini API capability diagnostics.",
     )
     parser.add_argument(
+        "--inventory",
+        action="store_true",
+        help="Inspect local PDF corpus inventory and SQLite checkpoint statuses without processing PDFs.",
+    )
+    parser.add_argument(
+        "--source-dir",
+        type=str,
+        default=None,
+        help="Optional PDF corpus directory to inspect with --inventory.",
+    )
+    parser.add_argument(
         "--run-diagnostic-fixture",
         action="store_true",
         help="Run the real Python verification, self-correction, and 9-layer quality gate on the diagnostic regression fixture and emit JSON.",
@@ -678,6 +973,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         type=str,
         default=None,
         help="Path to a single SSC CGL PDF file to convert and verify.",
+    )
+    parser.add_argument(
+        "--json-full",
+        action="store_true",
+        help="When used with --pdf, emit the full PipelineExecutionArtifact JSON (metadata, qualityReport, schemaValidation, verifications, correctionRecords, cbtPayload).",
     )
     parser.add_argument(
         "--expected-questions",
@@ -703,6 +1003,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(diag, indent=2))
         return 0
 
+    if args.inventory:
+        inv = pipeline.inspect_corpus_inventory(source_dir=args.source_dir)
+        print(json.dumps(inv, indent=2, ensure_ascii=False))
+        return 0
+
     if args.run_diagnostic_fixture:
         out = pipeline.run_diagnostic_fixture_verification(
             enable_self_correction=not args.no_self_correction,
@@ -716,7 +1021,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             pdf_path=args.pdf,
             expected_total_questions=args.expected_questions,
         )
-        print(json.dumps(artifact.quality_report.to_dict(), indent=2))
+        if args.json_full:
+            full_out = {
+                "isDiagnosticFixture": False,
+                "documentMetadata": artifact.document_metadata.to_dict(),
+                "qualityReport": artifact.quality_report.to_dict(),
+                "schemaValidation": artifact.schema_validation.to_dict(),
+                "verifications": [v.to_dict() for v in artifact.verifications],
+                "correctionRecords": [c.to_dict() for c in artifact.correction_records],
+                "routingDecisions": [d.to_dict() for d in artifact.routing_decisions],
+                "reportPaths": artifact.report_paths,
+                "cbtOutputPath": artifact.cbt_output_path,
+                "cbtPayload": artifact.cbt_payload,
+            }
+            print(json.dumps(full_out, indent=2, ensure_ascii=False))
+        else:
+            print(json.dumps(artifact.quality_report.to_dict(), indent=2))
         return 0 if artifact.quality_report.is_ready_for_publish else 2
 
     parser.print_help()

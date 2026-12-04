@@ -247,7 +247,7 @@ class SourceVerificationEngine:
         sequential_ids = opt_ids == EXPECTED_OPT_SEQUENCE[:opt_count] and opt_count >= min_opts
 
         non_empty_opts = all(
-            bool((o.text_en and o.text_en.strip()) or o.svg_code or o.diagram_asset)
+            bool((o.text_en and o.text_en.strip()) or o.svg_code or o.diagram_asset or o.image_url)
             for o in question.options
         )
         # Verify each option against its raw_text_en
@@ -382,7 +382,7 @@ class SourceVerificationEngine:
                     extracted_value=(
                         f"svg_question={bool(question.svg_question)}, "
                         f"diagram_assets={len(question.diagram_assets)}, "
-                        f"svg_options={len(question.svg_options)}"
+                        f"svg_options={len(question.svg_options or [])}"
                     ),
                     matches=has_valid_visual,
                     similarity_score=1.0 if has_valid_visual else 0.0,
@@ -560,9 +560,9 @@ class SourceVerificationEngine:
         a_clean = MathExtractor().normalize_math_to_unicode(a).normalized_text
         a_clean = re.sub(r"</?(?:u|b|i|s|strike|ins|del)>", "", a_clean, flags=re.IGNORECASE)
         a_clean = re.sub(r"\[(?:bold|underline):([^\]]+)\]", r"\1", a_clean)
-        a_clean = re.sub(r"(?:\*\*|__)([^*_]+)(?:\*\*|__)", r"\1", a_clean)
+        a_clean = re.sub(r"(?:\*\*|__|~~)([^*_~]+)(?:\*\*|__|~~)", r"\1", a_clean)
         b_clean = re.sub(r"\[(?:bold|underline):([^\]]+)\]", r"\1", b)
-        b_clean = re.sub(r"(?:\*\*|__)([^*_]+)(?:\*\*|__)", r"\1", b_clean)
+        b_clean = re.sub(r"(?:\*\*|__|~~)([^*_~]+)(?:\*\*|__|~~)", r"\1", b_clean)
         return SequenceMatcher(None, a_clean, b_clean).ratio()
 
     @staticmethod

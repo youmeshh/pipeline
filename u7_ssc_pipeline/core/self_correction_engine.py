@@ -301,14 +301,18 @@ class SelfCorrectionEngine:
                 bbox = question.question_bbox or BoundingBox(
                     question.source_page, 36.0, 50.0, 550.0, 200.0
                 )
-                reconstructed = [
-                    ReconstructedLine(
-                        page_number=question.source_page,
-                        text=ln,
-                        bbox=bbox,
-                    )
-                    for ln in source_lines
-                ]
+                reconstructed: List[ReconstructedLine] = []
+                for ln in source_lines:
+                    if isinstance(ln, ReconstructedLine):
+                        reconstructed.append(ln)
+                    elif isinstance(ln, str) and ln.strip():
+                        reconstructed.append(
+                            ReconstructedLine(
+                                page_number=question.source_page,
+                                text=ln.strip(),
+                                bbox=bbox,
+                            )
+                        )
                 stem_lines, parsed_opts, _ = self.option_parser.split_question_and_options(
                     reconstructed,
                     question_number=question.question_number,

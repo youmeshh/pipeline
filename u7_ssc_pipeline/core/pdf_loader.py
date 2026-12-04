@@ -141,6 +141,19 @@ class PDFLoader:
                 text_dict = page.get_text("dict")
                 drawings = page.get_drawings()
                 images = page.get_images(full=True)
+                image_bboxes: List[Dict[str, Any]] = []
+                for img_item in images:
+                    xref = int(img_item[0])
+                    try:
+                        for r in page.get_image_rects(xref):
+                            image_bboxes.append(
+                                {
+                                    "xref": xref,
+                                    "bbox": (float(r.x0), float(r.y0), float(r.x1), float(r.y1)),
+                                }
+                            )
+                    except Exception:
+                        pass
                 return {
                     "page_number": page_number,
                     "width": float(rect.width),
@@ -149,6 +162,7 @@ class PDFLoader:
                     "vector_drawing_count": len(drawings),
                     "drawings": drawings,
                     "image_list": images,
+                    "image_bboxes": image_bboxes,
                     "backend": "pymupdf",
                 }
             finally:
@@ -259,11 +273,32 @@ class PDFLoader:
                     flags = int(raw_span.get("flags", 0))
 
                     # PyMuPDF font flags: bit 0 = superscript (1), bit 1 = italic (2), bit 4 = bold (16)
+                    # Also detect Prepp custom bold/italic-bold Type3 fonts:
+                    # Type3 (379/399/409/420/470/485/807/825/836/838 0 R) where flags == 0
+                    is_prepp_type3_bold = bool(
+                        any(
+                            t3_id in font_name
+                            for t3_id in (
+                                "379",
+                                "399",
+                                "409",
+                                "420",
+                                "470",
+                                "485",
+                                "807",
+                                "825",
+                                "836",
+                                "838",
+                            )
+                        )
+                        and ("type3" in font_name.lower() or "0 r" in font_name.lower() or "t3" in font_name.lower())
+                    )
                     is_super = bool(flags & 1) or bool(raw_span.get("is_superscript", False))
                     is_italic = bool(flags & 2) or ("italic" in font_name.lower())
                     is_bold = (
                         bool(flags & 16)
                         or ("bold" in font_name.lower())
+                        or is_prepp_type3_bold
                         or bool(raw_span.get("is_bold", False))
                     )
                     is_underlined = bool(raw_span.get("is_underlined", False))
