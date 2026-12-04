@@ -875,11 +875,24 @@ class OptionParser:
 
             # If we are already inside an option, check that we haven't passed Correct Ans + denominator band
             if current_opt_id is not None:
+                prev_opt_lines = raw_option_groups.get(current_opt_id) or []
+                is_direct_wrapped_continuation = bool(
+                    not active_inline_columns
+                    and prev_opt_lines
+                    and prev_opt_lines[-1].page_number == line.page_number
+                    and -2.0 <= (line.bbox.y0 - prev_opt_lines[-1].bbox.y1) <= 18.0
+                    and (
+                        prev_opt_lines[0].bbox.y0 >= (correct_ans_y1 - 6.0)
+                        if correct_ans_y1 is not None
+                        else False
+                    )
+                )
                 if (
                     correct_ans_y1 is not None
                     and line.page_number == correct_ans_page
                     and line.bbox.y0 > (correct_ans_y1 + 8.0)
                     and len(raw_option_groups) >= 4
+                    and not is_direct_wrapped_continuation
                 ):
                     continue
                 raw_option_groups[current_opt_id].append(line)

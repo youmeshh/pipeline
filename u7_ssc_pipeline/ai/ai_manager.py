@@ -178,11 +178,17 @@ class AIManager:
             )
             if resp.success and resp.text:
                 payload = self.vision.parse_json_payload_safely(resp.text)
-                recovered_en = (
-                    str(payload["text_en"]).strip()
-                    if payload and "text_en" in payload
-                    else resp.text.strip()
-                )
+                if payload and "text_en" in payload:
+                    recovered_en = str(payload["text_en"]).strip()
+                else:
+                    # Reject unstructured full-card dumps that leak options, Hindi, or Correct Ans into stem
+                    raw_resp = resp.text.strip()
+                    if any(
+                        bad in raw_resp
+                        for bad in ("Correct Ans", "(A)", "(B)", "\n(C)", "\n(D)")
+                    ):
+                        return None
+                    recovered_en = raw_resp
                 question.ai_vision_extracted_text = recovered_en
                 question.ai_vision_confidence = 0.95
                 question.text_en = recovered_en

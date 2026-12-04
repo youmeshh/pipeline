@@ -81,6 +81,41 @@ class SanitizerFormatter:
         if RESIDUAL_LATEX_COMMAND_RE.search(working) or "$" in working:
             warnings.append("Residual LaTeX syntax detected after Unicode normalization.")
 
+        # 4b. Normalize Type3 duplicated Devanagari dependent vowel signs/matras (e.g. फ़ॉॉर्मैट -> फ़ॉर्मैट)
+        working = re.sub(
+            r"([\u093e-\u094c\u094e\u094f\u0962\u0963\u093c\u094d\u0901-\u0903])\1+",
+            r"\1",
+            working,
+        )
+
+        # 4c. Clean bold delimiters trapped across colons/slashes (e.g. `number**: 43...**`, `सा**/**से`)
+        working = re.sub(r"\*\*\s*/\s*\*\*", "/", working)
+
+        def _shift_unclosed_colon_bold(m: re.Match[str]) -> str:
+            prefix = working[: m.start()]
+            if prefix.count("**") % 2 == 0:
+                return f"{m.group(1)}{m.group(2)}{m.group(3) or ' '}**"
+            return m.group(0)
+
+        working = re.sub(
+            r"([A-Za-z0-9\u0900-\u097F])\*\*(:)(\s*)(?=[^\s\*])",
+            _shift_unclosed_colon_bold,
+            working,
+        )
+        working = re.sub(r"\*\*\s*\*\*", "", working)
+
+        # 4d. Fix superscript spacing (`64x ²+` -> `64x² +`) and `△XY Z` -> `△XYZ`
+        working = re.sub(r"([A-Za-z0-9\)])\s+([²³⁴])", r"\1\2", working)
+        working = re.sub(r"([²³⁴])([+\−=])", r"\1 \2", working)
+        working = re.sub(r"(△[A-Z]{1,2})\s+([A-Z]\b)", r"\1\2", working)
+
+        # 4e. Ensure a clean space after lowercase sentence periods before Capitalized/numbered markers (`word.**Prudent**`, `.2. `)
+        working = re.sub(
+            r"([a-z]{2,}\.)(\*{0,2}_{0,2}(?:[A-Z][a-z]+|\d+\.))",
+            r"\1 \2",
+            working,
+        )
+
         # 5. Clean whitespace and enforce Devanagari<->digit/% and blank spacing (ADR-006)
         lines = [
             TextExtractor.normalize_bilingual_and_blank_spacing(

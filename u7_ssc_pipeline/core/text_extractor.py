@@ -505,6 +505,20 @@ class TextExtractor:
         # Strategy 1: Explicit line-by-line bilingual separation
         en_lines: List[str] = []
         hi_lines: List[str] = []
+        seen_hindi_block = False
+        math_words = {
+            "sin",
+            "cos",
+            "tan",
+            "cot",
+            "sec",
+            "cosec",
+            "csc",
+            "log",
+            "max",
+            "min",
+            "mod",
+        }
 
         for raw_line in cleaned.splitlines():
             line = raw_line.strip()
@@ -512,28 +526,17 @@ class TextExtractor:
                 continue
 
             # Check balanced parenthetical Hindi on single line first
-            line_balanced = self.extract_trailing_balanced_parenthesis_hindi(line)
-            if line_balanced is not None:
-                en_lines.append(line_balanced[0])
-                hi_lines.append(line_balanced[1])
-                continue
+            if not seen_hindi_block:
+                line_balanced = self.extract_trailing_balanced_parenthesis_hindi(line)
+                if line_balanced is not None:
+                    en_lines.append(line_balanced[0])
+                    hi_lines.append(line_balanced[1])
+                    seen_hindi_block = True
+                    continue
 
             hi_chars = len(DEVANAGARI_CHAR_RE.findall(line))
             has_hi = hi_chars > 0
             has_en = bool(LATIN_CHAR_RE.search(line))
-            math_words = {
-                "sin",
-                "cos",
-                "tan",
-                "cot",
-                "sec",
-                "cosec",
-                "csc",
-                "log",
-                "max",
-                "min",
-                "mod",
-            }
             long_en_words = [
                 w
                 for w in re.findall(r"[A-Za-z]{4,}", line)
@@ -546,8 +549,27 @@ class TextExtractor:
                 not has_en
                 or (hi_chars >= 3 and not has_long_english_word)
                 or (starts_with_hi and not has_long_english_word)
+                or (
+                    hi_chars >= 6
+                    and len(en_lines) > 0
+                    and " | " not in line
+                    and " || " not in line
+                )
             ):
                 hi_lines.append(line)
+                seen_hindi_block = True
+            elif seen_hindi_block and not has_hi:
+                norm_line = re.sub(r"\s+", " ", line).strip()
+                norm_en_set = {re.sub(r"\s+", " ", el).strip() for el in en_lines}
+                hi_expects_body = bool(hi_lines and hi_lines[-1].rstrip().endswith(":"))
+                if (
+                    norm_line in norm_en_set
+                    or hi_expects_body
+                    or not has_long_english_word
+                ):
+                    hi_lines.append(line)
+                else:
+                    en_lines.append(line)
             elif has_en and not has_hi:
                 en_lines.append(line)
             else:
@@ -557,9 +579,34 @@ class TextExtractor:
                     en_lines.append(en_part)
                 if hi_part:
                     hi_lines.append(hi_part)
+                    seen_hindi_block = True
 
-        en_text = " ".join(en_lines).strip()
-        hi_text = " ".join(hi_lines).strip() if hi_lines else None
+        def _join_lines(parts: List[str]) -> str:
+            if not parts:
+                return ""
+            if len(parts) == 1:
+                return parts[0]
+            struct_re = re.compile(
+                r"^(?:Statements?|Conclusions?|Assumptions?|Original\s+Address|"
+                r"कथन|निष्कर्ष|मान्यताएँ|मूल\s+पता|"
+                r"[PQRS]\.|[IVX]{1,4}\.|[1-9]\.|[1-9]\))\s*(?::|$|\S)",
+                re.IGNORECASE,
+            )
+            out_buf = [parts[0]]
+            for p_ln in parts[1:]:
+                prev_ln = out_buf[-1].rstrip()
+                if (
+                    struct_re.match(p_ln)
+                    or prev_ln.endswith(":")
+                    or struct_re.match(prev_ln)
+                ):
+                    out_buf.append("\n" + p_ln)
+                else:
+                    out_buf.append(" " + p_ln)
+            return "".join(out_buf).strip()
+
+        en_text = _join_lines(en_lines)
+        hi_text = _join_lines(hi_lines) if hi_lines else None
 
         # Never silently copy English into Hindi
         if hi_text and hi_text == en_text:

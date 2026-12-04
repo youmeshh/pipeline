@@ -197,7 +197,14 @@ class HybridExtractionRouter:
             question.text_en = res_en.normalized_text
             question.raw_math_fragments = res_en.raw_math_fragments
             question.normalized_math_fragments = res_en.normalized_math_fragments
-            if self.ai_manager.is_ai_available and question.has_detached_katex:
+            needs_math_ai_recovery = bool(
+                not question.text_en.strip()
+                or res_en.has_math and self.math_extractor.has_empty_math_hole(question.text_en)
+                or "\\" in question.text_en
+                or "$" in question.text_en
+                or question.has_unrendered_vector_math
+            )
+            if self.ai_manager.is_ai_available and question.has_detached_katex and needs_math_ai_recovery:
                 recovered = self.ai_manager.assist_question_recovery(
                     question,
                     ErrorCategory.DETACHED_KATEX_MATH,

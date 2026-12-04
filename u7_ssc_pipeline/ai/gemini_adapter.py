@@ -97,6 +97,7 @@ class GeminiAdapter:
         self._client: Any = None
         self._request_timestamps: List[float] = []
         self._response_cache: Dict[str, GeminiResponse] = {}
+        self._primary_unavailable: bool = False
 
     def _compute_cache_key(
         self,
@@ -234,7 +235,7 @@ class GeminiAdapter:
                 error_message="GEMINI_API_KEY is not configured in environment.",
             )
 
-        models_to_try = [primary_model]
+        models_to_try = [] if (self._primary_unavailable and fallback_model and fallback_model != primary_model) else [primary_model]
         if fallback_model and fallback_model != primary_model:
             models_to_try.append(fallback_model)
 
@@ -242,7 +243,7 @@ class GeminiAdapter:
         last_error = "Unknown Gemini API error"
 
         for model_idx, active_model in enumerate(models_to_try):
-            if model_idx > 0:
+            if active_model != primary_model:
                 self.usage.fallback_model_activations += 1
                 logger.info(
                     "Falling back from primary model '%s' to '%s'",
@@ -309,6 +310,8 @@ class GeminiAdapter:
                     )
                     if self.config.ai.enable_response_cache:
                         self._response_cache[cache_key] = result
+                    if active_model != primary_model:
+                        self._primary_unavailable = True
                     return result
                 except Exception as exc:
                     last_error = f"{type(exc).__name__}: {exc}"
@@ -319,6 +322,13 @@ class GeminiAdapter:
                         active_model,
                         last_error,
                     )
+                    if (
+                        active_model == primary_model
+                        and fallback_model
+                        and fallback_model != primary_model
+                        and ("503" in last_error or "UNAVAILABLE" in last_error or "404" in last_error)
+                    ):
+                        break
                     if attempt < max_attempts:
                         time.sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
 

@@ -36,11 +36,12 @@ Supporting text hint (if any):
 {hint_text}
 """
 
-PROMPT_MATH_INTERPRETATION = """Reconstruct the detached KaTeX/vector mathematical expression from the following PDF span dump and region image.
+PROMPT_MATH_INTERPRETATION = """Reconstruct ONLY the English question stem (with clean Unicode mathematical symbols) from the following PDF span dump and region image.
 Rules:
-1. Do NOT use LaTeX ($ or \\frac or \\sqrt).
-2. Do NOT simplify or evaluate the expression.
-3. Use exact Unicode symbols: √, ÷, ×, +, −, =, ², ³, ⁴, °, ∠, ≅, π, θ, α, β, %.
+1. Return strict JSON with key: "text_en" (ONLY the English question stem; omit question number, Hindi translation, options (A)-(D), and Correct Ans).
+2. Do NOT use LaTeX ($ or \\frac or \\sqrt).
+3. Do NOT simplify or evaluate the expression.
+4. Use exact Unicode symbols: √, ÷, ×, +, −, =, ², ³, ⁴, °, ∠, ≅, π, θ, α, β, %.
 Raw span sequence:
 {raw_spans}
 """
