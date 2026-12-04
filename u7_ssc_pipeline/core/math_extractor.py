@@ -345,12 +345,17 @@ class MathExtractor:
         ]
 
     def reconstruct_spans_with_math(
-        self, spans: List[RichTextSpan]
+        self,
+        spans: List[RichTextSpan],
+        baseline_size: Optional[float] = None,
     ) -> Tuple[str, bool]:
         """
         Reconstruct a line or block of `RichTextSpan` objects, converting spans marked
         as `is_superscript` or `is_subscript` (or vertically offset KaTeX exponents)
         into exact Unicode superscript/subscript characters.
+        Uses explicit `baseline_size` (or max full-size span font size) so 6.6pt superscripts
+        inside short numerator/denominator groups (`d²`, `4r²`, `cosec² θ`) are never missed
+        due to a skewed 50% median.
         Returns `(reconstructed_text, had_detached_katex)`.
         """
         if not spans:
@@ -359,14 +364,31 @@ class MathExtractor:
         had_detached_katex = False
         output_chunks: List[str] = []
 
-        # Determine dominant baseline font size
-        font_sizes = sorted(s.font_size for s in spans if s.text.strip())
-        median_size = font_sizes[len(font_sizes) // 2] if font_sizes else 10.0
+        # Determine dominant baseline font size without letting 6.6pt script spans skew the reference size
+        non_script_sizes = [
+            s.font_size
+            for s in spans
+            if self.strip_zero_width_artifacts(s.text).strip()
+            and s.font_size > 0
+            and not s.is_superscript
+            and not s.is_subscript
+        ]
+        if baseline_size is not None and baseline_size > 0:
+            ref_size = baseline_size
+        elif non_script_sizes:
+            max_sz = max(non_script_sizes)
+            ref_size = max_sz if max_sz >= 8.5 else 9.5
+        else:
+            ref_size = 9.5
 
         prev_span: RichTextSpan | None = None
+        last_was_script = False
+
         for sp in spans:
-            raw_t = sp.text
+            raw_t = self.strip_zero_width_artifacts(sp.text)
             if not raw_t:
+                if "\u200b" in sp.text:
+                    had_detached_katex = True
                 continue
 
             is_katex_font = any(
@@ -381,40 +403,608 @@ class MathExtractor:
             is_spatial_sub = False
             if (
                 prev_span is not None
-                and sp.font_size <= median_size * 0.82
-                and abs(sp.bbox.x0 - prev_span.bbox.x1) <= 6.0
+                and abs(sp.bbox.x0 - prev_span.bbox.x1) <= 6.5
             ):
                 prev_mid_y = (prev_span.bbox.y0 + prev_span.bbox.y1) / 2.0
                 curr_mid_y = (sp.bbox.y0 + sp.bbox.y1) / 2.0
-                if (prev_mid_y - curr_mid_y) >= 1.8:
+                dy = prev_mid_y - curr_mid_y
+                is_smaller = (
+                    (0 < sp.font_size <= ref_size * 0.82)
+                    or (prev_span.font_size > 0 and 0 < sp.font_size <= prev_span.font_size * 0.86)
+                )
+                if is_smaller and dy >= 1.2:
                     is_spatial_super = True
                     had_detached_katex = True
-                elif (curr_mid_y - prev_mid_y) >= 1.8:
+                elif (
+                    dy >= 1.8
+                    and sp.font_size <= max(ref_size * 0.88, prev_span.font_size)
+                    and re.fullmatch(r"[0-9+\-nxy]+", raw_t.strip())
+                ):
+                    is_spatial_super = True
+                    had_detached_katex = True
+                elif is_smaller and (-dy) >= 1.4:
                     is_spatial_sub = True
                     had_detached_katex = True
 
             if sp.is_superscript or is_spatial_super:
                 stripped = raw_t.strip()
                 if stripped in ("o", "O", "0") and prev_span and prev_span.text.strip()[-1:].isdigit():
-                    # Detached degree symbol rendered as superscript '0' or 'o'
                     output_chunks.append("°")
                 else:
                     output_chunks.append(stripped.translate(SUPERSCRIPT_MAP))
+                last_was_script = True
             elif sp.is_subscript or is_spatial_sub:
                 output_chunks.append(raw_t.strip().translate(SUBSCRIPT_MAP))
+                last_was_script = True
             else:
-                if (
-                    prev_span is not None
-                    and (sp.bbox.x0 - prev_span.bbox.x1) > 2.0
-                    and output_chunks
-                    and not output_chunks[-1].endswith(" ")
-                    and not raw_t.startswith(" ")
-                ):
-                    output_chunks.append(" ")
+                if prev_span is not None and output_chunks:
+                    gap = sp.bbox.x0 - prev_span.bbox.x1
+                    needs_sp = gap > 2.0
+                    # If a superscript just preceded an angle/variable on a trig function (e.g. cosec² θ),
+                    # ensure space before θ when θ sits after the superscript
+                    if (
+                        last_was_script
+                        and re.match(r"^[θαβγA-Za-z]", raw_t.strip())
+                        and re.search(r"(?:sin|cos|tan|cot|sec|cosec|csc)[²³⁴⁵⁶⁷⁸⁹⁰¹]+$", "".join(output_chunks), re.IGNORECASE)
+                    ):
+                        needs_sp = True
+                    if (
+                        needs_sp
+                        and not output_chunks[-1].endswith(" ")
+                        and not raw_t.startswith(" ")
+                    ):
+                        output_chunks.append(" ")
                 output_chunks.append(raw_t)
                 prev_span = sp
+                last_was_script = False
 
         return "".join(output_chunks), had_detached_katex
+
+    @staticmethod
+    def _needs_fraction_parens(part: str) -> bool:
+        """
+        Return True if `part` is a multi-token / operator expression (`+`, `−`, `-`, `×`, `÷`, `/`)
+        that requires outer parentheses when formatted as a linear `num / den` fraction.
+        Leaves simple tokens (`2`, `3`, `√2`, `d²`, `4r²`, `-2`) unparenthesized.
+        """
+        s = part.strip()
+        if not s:
+            return False
+        # Already wrapped in balanced outer parentheses
+        if s.startswith("(") and s.endswith(")"):
+            depth = 0
+            balanced_outer = True
+            for idx, ch in enumerate(s):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and idx < len(s) - 1:
+                        balanced_outer = False
+                        break
+            if balanced_outer and depth == 0:
+                return False
+        # Simple negative number (e.g. -2 or −3) does not need parens
+        if re.fullmatch(r"[\-−]?\d+(?:\.\d+)?", s):
+            return False
+        return any(op in s for op in ("+", "−", "-", "×", "÷", "/"))
+
+    def collapse_2d_math_spans(
+        self,
+        page_number: int,
+        spans: List[RichTextSpan],
+        radical_boxes: Optional[List[BoundingBox]] = None,
+        fraction_bars: Optional[List[BoundingBox]] = None,
+    ) -> Tuple[List[RichTextSpan], Dict[str, Any]]:
+        """
+        ADR-002 Revision 2: Deterministic Geometric Math-to-Unicode Reconstructor.
+        Collapses 2D vector fraction bars (`'re'`) and Bezier square-root radicals (`'c'`)
+        directly into baseline Pure Unicode `RichTextSpan` objects before line clustering:
+        - Stage 1: Inline single-line `'c'` radicals (`√0.09`, `√3`, `6 + 2√2`, `√2`)
+        - Stage 2: Inner-to-outer `'re'` fraction bars with closest-bar ownership, single-tier
+          coherence, mixed-fraction integer prefix (`11 2/3`, `14 3/5`), unary minus (`−3/2`),
+          and operator parenthesization (`(0.05 × ...) / (...)`, `(cosec² θ + sec² θ) / (...)`)
+        - Stage 3: Tall fraction-wrapping `'c'` radicals (`√(d² / 4r²)`)
+        Returns `(updated_spans, {"unconsumed_bars": [...], "unconsumed_rads": [...], "ambiguous_boxes": [...]})`.
+        """
+        rads = [r for r in (radical_boxes or []) if r.page_number == page_number]
+        bars = [b for b in (fraction_bars or []) if b.page_number == page_number]
+        if not spans or (not rads and not bars):
+            return list(spans), {
+                "unconsumed_bars": list(bars),
+                "unconsumed_rads": list(rads),
+                "ambiguous_boxes": [],
+            }
+
+        # Pre-process spans: strip zero-width placeholders near vector math primitives and
+        # split synthetic combined option-mixed-fraction spans (e.g. "(B) \u200b12 days" straddling a fraction bar)
+        working_spans: List[RichTextSpan] = []
+        synth_opt_frac_re = re.compile(
+            r"^\s*(?P<marker>\([A-Fa-f]\)\s*)?\u200b?(?P<whole>\d+)\s+(?P<rest>[A-Za-z].*)$"
+        )
+        for sp in spans:
+            if sp.bbox.page_number != page_number:
+                working_spans.append(sp)
+                continue
+
+            sp_mid_y = (sp.bbox.y0 + sp.bbox.y1) / 2.0
+            # Check if a single synthetic span straddles a fraction bar (e.g. test_2 "(B) \u200b12 days")
+            straddled_bar: Optional[BoundingBox] = None
+            for b in bars:
+                b_mid_y = (b.y0 + b.y1) / 2.0
+                if (
+                    abs(sp_mid_y - b_mid_y) <= 6.5
+                    and sp.bbox.x0 < (b.x0 - 2.0)
+                    and sp.bbox.x1 > (b.x1 + 2.0)
+                ):
+                    straddled_bar = b
+                    break
+
+            if straddled_bar is not None:
+                m_synth = synth_opt_frac_re.match(sp.text)
+                if m_synth:
+                    mk_txt = (m_synth.group("marker") or "").strip()
+                    whole_txt = m_synth.group("whole").strip()
+                    rest_txt = m_synth.group("rest").strip()
+                    cur_x0 = sp.bbox.x0
+                    if mk_txt:
+                        working_spans.append(
+                            RichTextSpan(
+                                text=mk_txt,
+                                bbox=BoundingBox(page_number, cur_x0, sp.bbox.y0, cur_x0 + 14.0, sp.bbox.y1),
+                                font_name=sp.font_name,
+                                font_size=sp.font_size,
+                                is_bold=sp.is_bold,
+                            )
+                        )
+                        cur_x0 += 16.0
+                    working_spans.append(
+                        RichTextSpan(
+                            text=whole_txt,
+                            bbox=BoundingBox(
+                                page_number,
+                                min(cur_x0, straddled_bar.x0 - 8.0),
+                                sp.bbox.y0,
+                                max(min(cur_x0, straddled_bar.x0 - 8.0) + 2.0, straddled_bar.x0 - 1.0),
+                                sp.bbox.y1,
+                            ),
+                            font_name=sp.font_name,
+                            font_size=sp.font_size,
+                            is_bold=sp.is_bold,
+                        )
+                    )
+                    working_spans.append(
+                        RichTextSpan(
+                            text=rest_txt,
+                            bbox=BoundingBox(
+                                page_number,
+                                straddled_bar.x1 + 2.0,
+                                sp.bbox.y0,
+                                max(straddled_bar.x1 + 18.0, sp.bbox.x1),
+                                sp.bbox.y1,
+                            ),
+                            font_name=sp.font_name,
+                            font_size=sp.font_size,
+                            is_bold=sp.is_bold,
+                        )
+                    )
+                    continue
+
+            if "\u200b" in sp.text:
+                near_primitive = any(
+                    abs(sp_mid_y - ((p.y0 + p.y1) / 2.0)) <= 16.0
+                    and not (sp.bbox.x1 < p.x0 - 16.0 or sp.bbox.x0 > p.x1 + 16.0)
+                    for p in (bars + rads)
+                )
+                if near_primitive:
+                    cleaned_t = self.strip_zero_width_artifacts(sp.text)
+                    if not cleaned_t.strip() and cleaned_t != " ":
+                        continue
+                    sp = RichTextSpan(
+                        text=cleaned_t,
+                        bbox=sp.bbox,
+                        font_name=sp.font_name,
+                        font_size=sp.font_size,
+                        is_bold=sp.is_bold,
+                        is_italic=sp.is_italic,
+                        is_underlined=sp.is_underlined,
+                        is_strikethrough=sp.is_strikethrough,
+                        is_superscript=sp.is_superscript,
+                        is_subscript=sp.is_subscript,
+                    )
+            working_spans.append(sp)
+
+        # Compute dominant normal baseline font size on this page
+        normal_sizes = sorted(
+            s.font_size
+            for s in working_spans
+            if s.bbox.page_number == page_number
+            and self.strip_zero_width_artifacts(s.text).strip()
+            and s.font_size >= 8.5
+            and not s.is_superscript
+            and not s.is_subscript
+        )
+        page_baseline_size = (
+            normal_sizes[len(normal_sizes) // 2] if normal_sizes else 9.5
+        )
+
+        # Identify protected option-marker spans (including split Prepp Type3 ['(', 'A'..'F', ')'])
+        protected_ids: set[int] = set()
+        page_sp_sorted = sorted(
+            [s for s in working_spans if s.bbox.page_number == page_number and s.text.strip()],
+            key=lambda s: (round(s.bbox.y0 / 3.0), s.bbox.x0),
+        )
+        for idx, s in enumerate(page_sp_sorted):
+            st = s.text.strip()
+            if re.match(r"^\s*(?:\(\s*[A-Fa-f]\s*\)|[A-Fa-f][\.\)])\s*$", st):
+                protected_ids.add(id(s))
+            if st == "(" and (idx + 2) < len(page_sp_sorted):
+                s1 = page_sp_sorted[idx + 1]
+                s2 = page_sp_sorted[idx + 2]
+                if (
+                    abs(s1.bbox.y0 - s.bbox.y0) <= 3.0
+                    and abs(s2.bbox.y0 - s.bbox.y0) <= 3.0
+                    and s1.text.strip().upper() in ("A", "B", "C", "D", "E", "F")
+                    and s2.text.strip() == ")"
+                    and (s2.bbox.x1 - s.bbox.x0) <= 24.0
+                ):
+                    protected_ids.add(id(s))
+                    protected_ids.add(id(s1))
+                    protected_ids.add(id(s2))
+
+        allowed_math_words = {"sin", "cos", "tan", "cot", "sec", "csc", "cosec", "log"}
+
+        def _is_protected_span(sp: RichTextSpan) -> bool:
+            if id(sp) in protected_ids:
+                return True
+            st = self.strip_zero_width_artifacts(sp.text).strip()
+            if not st:
+                return True
+            if sp.bbox.x0 < 72.0 and re.match(r"^\s*(?:Q\.?\s*)?\d{1,4}[\.\)]\s*$", st, re.IGNORECASE):
+                return True
+            if re.search(r"Correct\s*Ans", st, re.IGNORECASE):
+                return True
+            if re.search(r"[\u0900-\u097F]", st):
+                return True
+            if "✓" in st or "✔" in st:
+                return True
+            words = re.findall(r"[A-Za-z]{3,}", st)
+            if any(w.lower() not in allowed_math_words for w in words):
+                return True
+            return False
+
+        consumed_span_ids: set[int] = set()
+        consumed_rad_ids: set[int] = set()
+        consumed_bar_ids: set[int] = set()
+        ambiguous_boxes: List[BoundingBox] = []
+
+        # -----------------------------------------------------------------
+        # Stage 1: Resolve Inline Single-Line Bezier 'c' Radicals (h < 14.0 or no fraction bar inside)
+        # -----------------------------------------------------------------
+        deferred_tall_rads: List[BoundingBox] = []
+        for r in sorted(rads, key=lambda box: (box.y0, box.x0)):
+            r_mid_y = (r.y0 + r.y1) / 2.0
+            encloses_bar = any(
+                (r.y0 - 1.5) <= ((b.y0 + b.y1) / 2.0) <= (r.y1 + 1.5)
+                and (r.x0 - 4.0) <= b.x0 <= (r.x1 + 25.0)
+                for b in bars
+            )
+            if encloses_bar and r.height >= 13.5:
+                deferred_tall_rads.append(r)
+                continue
+
+            # Find radicand span starting inside [r.x0 - 2.0, r.x0 + 14.5] on [r.y0 - 3.5, r.y1 + 3.5]
+            candidates: List[RichTextSpan] = []
+            for sp in working_spans:
+                if sp.bbox.page_number != page_number or id(sp) in consumed_span_ids:
+                    continue
+                if _is_protected_span(sp):
+                    continue
+                st = self.strip_zero_width_artifacts(sp.text).strip()
+                if not st or st in ("+", "-", "−", "×", "÷", "=", "(", ")", ",", ".", ":", ";", "?"):
+                    continue
+                sp_mid_y = (sp.bbox.y0 + sp.bbox.y1) / 2.0
+                if (
+                    (r.y0 - 3.5) <= sp_mid_y <= (r.y1 + 3.5)
+                    and (r.x0 - 2.0) <= sp.bbox.x0 <= (r.x0 + 14.5)
+                    and sp.bbox.x1 > (r.x0 + 1.5)
+                ):
+                    candidates.append(sp)
+
+            if candidates:
+                candidates.sort(key=lambda s: s.bbox.x0)
+                target_sp = candidates[0]
+                clean_rad = self.strip_zero_width_artifacts(target_sp.text).strip()
+                if not clean_rad.startswith("√"):
+                    target_sp.text = f"√{clean_rad}"
+                target_sp.bbox = BoundingBox(
+                    page_number=page_number,
+                    x0=min(target_sp.bbox.x0, r.x0),
+                    y0=target_sp.bbox.y0,
+                    x1=target_sp.bbox.x1,
+                    y1=target_sp.bbox.y1,
+                )
+                consumed_rad_ids.add(id(r))
+
+        # -----------------------------------------------------------------
+        # Stage 2: Inner-to-Outer 're' Fraction Bar Collapse
+        # -----------------------------------------------------------------
+        collapsed_fraction_spans: List[RichTextSpan] = []
+        sorted_bars = sorted(bars, key=lambda b: (b.width, b.y0, b.x0))
+
+        for bar in sorted_bars:
+            bar_mid_y = (bar.y0 + bar.y1) / 2.0
+            # Guard against >= 3 vertically stacked fraction bars in the same column within 26pt
+            overlapping_col_bars = [
+                other
+                for other in bars
+                if not (other.x1 < bar.x0 + 1.0 or other.x0 > bar.x1 - 1.0)
+                and abs(((other.y0 + other.y1) / 2.0) - bar_mid_y) <= 26.0
+            ]
+            if len(overlapping_col_bars) >= 3:
+                ambiguous_boxes.append(bar)
+                continue
+
+            raw_num: List[RichTextSpan] = []
+            raw_den: List[RichTextSpan] = []
+
+            for sp in working_spans:
+                if sp.bbox.page_number != page_number or id(sp) in consumed_span_ids:
+                    continue
+                if _is_protected_span(sp):
+                    continue
+                st = self.strip_zero_width_artifacts(sp.text).strip()
+                if not st:
+                    continue
+                sp_mid_x = (sp.bbox.x0 + sp.bbox.x1) / 2.0
+                sp_mid_y = (sp.bbox.y0 + sp.bbox.y1) / 2.0
+
+                # Never absorb baseline punctuation centered on bar_mid_y ('.', ',', '=', ':', ';', '?')
+                if st in (".", ",", "=", ":", ";", "?", "!") and abs(sp_mid_y - bar_mid_y) <= 3.5:
+                    continue
+
+                if not ((bar.x0 - 2.5) <= sp_mid_x <= (bar.x1 + 2.5)):
+                    continue
+
+                # Numerator candidate above bar
+                if (bar.y0 - 16.0) <= sp_mid_y <= (bar.y0 - 0.4):
+                    # Closest-bar guard: ensure no other bar above sp is closer to sp
+                    closer_upper_bar = any(
+                        b2 is not bar
+                        and not (b2.x1 < sp.bbox.x0 - 2.0 or b2.x0 > sp.bbox.x1 + 2.0)
+                        and ((b2.y0 + b2.y1) / 2.0) < sp_mid_y
+                        and (sp_mid_y - b2.y1) < (bar.y0 - sp_mid_y)
+                        for b2 in bars
+                    )
+                    if not closer_upper_bar:
+                        raw_num.append(sp)
+
+                # Denominator candidate below bar
+                elif (bar.y1 + 0.4) <= sp_mid_y <= (bar.y1 + 14.0):
+                    # Closest-bar guard: ensure no other bar below sp is closer to sp (e.g. Q59 HI bar below EN denominator)
+                    closer_lower_bar = any(
+                        b2 is not bar
+                        and not (b2.x1 < sp.bbox.x0 - 2.0 or b2.x0 > sp.bbox.x1 + 2.0)
+                        and ((b2.y0 + b2.y1) / 2.0) > sp_mid_y
+                        and (b2.y0 - sp_mid_y) < (sp_mid_y - bar.y1)
+                        for b2 in bars
+                    )
+                    if not closer_lower_bar:
+                        raw_den.append(sp)
+
+            # Enforce single-tier vertical coherence within raw_num and raw_den (<= 5.2pt from closest full-size span)
+            def _filter_coherent_tier(cands: List[RichTextSpan], ref_y: float) -> List[RichTextSpan]:
+                if not cands:
+                    return []
+                full_cands = [
+                    c for c in cands if c.font_size >= page_baseline_size * 0.80 and not c.is_superscript and not c.is_subscript
+                ]
+                anchor_pool = full_cands if full_cands else cands
+                anchor_sp = min(
+                    anchor_pool,
+                    key=lambda c: abs(((c.bbox.y0 + c.bbox.y1) / 2.0) - ref_y),
+                )
+                anchor_mid_y = (anchor_sp.bbox.y0 + anchor_sp.bbox.y1) / 2.0
+                return [
+                    c
+                    for c in cands
+                    if abs(((c.bbox.y0 + c.bbox.y1) / 2.0) - anchor_mid_y) <= 5.2
+                ]
+
+            num_spans = _filter_coherent_tier(raw_num, bar.y0)
+            den_spans = _filter_coherent_tier(raw_den, bar.y1)
+
+            if not num_spans or not den_spans:
+                ambiguous_boxes.append(bar)
+                continue
+
+            num_raw, _ = self.reconstruct_spans_with_math(
+                sorted(num_spans, key=lambda s: s.bbox.x0),
+                baseline_size=page_baseline_size,
+            )
+            den_raw, _ = self.reconstruct_spans_with_math(
+                sorted(den_spans, key=lambda s: s.bbox.x0),
+                baseline_size=page_baseline_size,
+            )
+            num_str = self.strip_zero_width_artifacts(
+                self.normalize_math_to_unicode(num_raw).normalized_text
+            ).strip()
+            den_str = self.strip_zero_width_artifacts(
+                self.normalize_math_to_unicode(den_raw).normalized_text
+            ).strip()
+
+            if not num_str or not den_str:
+                ambiguous_boxes.append(bar)
+                continue
+
+            # Check for optional mixed-fraction integer prefix (e.g. 11, 14, 16, 13, 18) or unary minus (−, -) left of bar
+            prefix_sp: Optional[RichTextSpan] = None
+            prefix_candidates: List[RichTextSpan] = []
+            for sp in working_spans:
+                if (
+                    sp.bbox.page_number != page_number
+                    or id(sp) in consumed_span_ids
+                    or sp in num_spans
+                    or sp in den_spans
+                ):
+                    continue
+                if _is_protected_span(sp):
+                    continue
+                st = self.strip_zero_width_artifacts(sp.text).strip()
+                if not st:
+                    continue
+                sp_mid_y = (sp.bbox.y0 + sp.bbox.y1) / 2.0
+                if abs(sp_mid_y - bar_mid_y) <= 6.5 and -1.5 <= (bar.x0 - sp.bbox.x1) <= 6.0:
+                    if (num_str.isdigit() and den_str.isdigit() and re.fullmatch(r"\d+", st)) or st in ("−", "-"):
+                        prefix_candidates.append(sp)
+
+            if prefix_candidates:
+                prefix_candidates.sort(key=lambda s: s.bbox.x1)
+                prefix_sp = prefix_candidates[-1]
+
+            num_fmt = f"({num_str})" if self._needs_fraction_parens(num_str) else num_str
+            den_fmt = f"({den_str})" if self._needs_fraction_parens(den_str) else den_str
+
+            if num_str.isdigit() and den_str.isdigit():
+                core_frac = f"{num_fmt}/{den_fmt}"
+            else:
+                core_frac = f"{num_fmt} / {den_fmt}"
+
+            if prefix_sp is not None:
+                p_clean = self.strip_zero_width_artifacts(prefix_sp.text).strip()
+                if re.fullmatch(r"\d+", p_clean):
+                    frac_text = f"{p_clean} {core_frac}"
+                else:
+                    frac_text = f"−{core_frac}"
+            else:
+                frac_text = core_frac
+
+            all_consumed = list(num_spans) + list(den_spans) + ([prefix_sp] if prefix_sp else [])
+            syn_x0 = min([bar.x0] + [s.bbox.x0 for s in all_consumed])
+            syn_x1 = max([bar.x1] + [s.bbox.x1 for s in all_consumed])
+
+            # Determine baseline y0, y1 for the collapsed fraction span
+            if prefix_sp is not None:
+                syn_y0, syn_y1 = prefix_sp.bbox.y0, prefix_sp.bbox.y1
+            else:
+                target_y0 = bar_mid_y - 5.5
+                # Prefer an immediately adjacent same-column baseline span within 38pt horizontally
+                nearby_same_col = [
+                    sp
+                    for sp in working_spans
+                    if sp.bbox.page_number == page_number
+                    and id(sp) not in consumed_span_ids
+                    and sp not in all_consumed
+                    and abs(sp.bbox.y0 - target_y0) <= 5.5
+                    and (
+                        abs(sp.bbox.x1 - syn_x0) <= 38.0
+                        or abs(sp.bbox.x0 - syn_x1) <= 38.0
+                    )
+                ]
+                if nearby_same_col:
+                    closest_nb = min(
+                        nearby_same_col,
+                        key=lambda s: min(abs(s.bbox.x1 - syn_x0), abs(s.bbox.x0 - syn_x1)),
+                    )
+                    syn_y0, syn_y1 = closest_nb.bbox.y0, closest_nb.bbox.y1
+                else:
+                    nearby_baseline = [
+                        sp
+                        for sp in working_spans
+                        if sp.bbox.page_number == page_number
+                        and id(sp) not in consumed_span_ids
+                        and sp not in all_consumed
+                        and abs(sp.bbox.y0 - target_y0) <= 3.5
+                        and (
+                            abs(sp.bbox.x1 - syn_x0) <= 90.0
+                            or abs(sp.bbox.x0 - syn_x1) <= 90.0
+                        )
+                    ]
+                    if nearby_baseline:
+                        closest_nb = min(
+                            nearby_baseline,
+                            key=lambda s: min(abs(s.bbox.x1 - syn_x0), abs(s.bbox.x0 - syn_x1)),
+                        )
+                        syn_y0, syn_y1 = closest_nb.bbox.y0, closest_nb.bbox.y1
+                    else:
+                        syn_y0, syn_y1 = target_y0, bar_mid_y + 4.5
+
+            for s in all_consumed:
+                consumed_span_ids.add(id(s))
+            consumed_bar_ids.add(id(bar))
+
+            syn_span = RichTextSpan(
+                text=frac_text,
+                bbox=BoundingBox(page_number, syn_x0, syn_y0, max(syn_x0 + 4.0, syn_x1), syn_y1),
+                font_name="KaTeX_Main-Regular",
+                font_size=page_baseline_size,
+            )
+            working_spans.append(syn_span)
+            collapsed_fraction_spans.append(syn_span)
+
+        # -----------------------------------------------------------------
+        # Stage 3: Resolve Tall Fraction-Wrapping Radicals (e.g. Q75 Opt C: √(d² / 4r²))
+        # -----------------------------------------------------------------
+        for r in deferred_tall_rads:
+            if id(r) in consumed_rad_ids:
+                continue
+            r_mid_y = (r.y0 + r.y1) / 2.0
+            matched_frac: Optional[RichTextSpan] = None
+            for f_sp in collapsed_fraction_spans:
+                if id(f_sp) in consumed_span_ids:
+                    continue
+                f_mid_y = (f_sp.bbox.y0 + f_sp.bbox.y1) / 2.0
+                if (
+                    -2.0 <= (f_sp.bbox.x0 - r.x0) <= 18.0
+                    and abs(r_mid_y - f_mid_y) <= 9.0
+                ):
+                    matched_frac = f_sp
+                    break
+
+            if matched_frac is not None:
+                matched_frac.text = f"√({matched_frac.text})"
+                new_x0 = min(matched_frac.bbox.x0, r.x0)
+                new_y0 = matched_frac.bbox.y0
+                new_y1 = matched_frac.bbox.y1
+                # Snap baseline y0 to adjacent option marker / colon on the same column (e.g. Q75 (C) at y=394.40)
+                adj_col_spans = [
+                    sp
+                    for sp in working_spans
+                    if sp.bbox.page_number == page_number
+                    and sp is not matched_frac
+                    and id(sp) not in consumed_span_ids
+                    and abs(sp.bbox.y0 - new_y0) <= 8.5
+                    and (
+                        abs(sp.bbox.x1 - new_x0) <= 28.0
+                        or abs(sp.bbox.x0 - matched_frac.bbox.x1) <= 28.0
+                    )
+                ]
+                if adj_col_spans:
+                    closest_adj = min(
+                        adj_col_spans,
+                        key=lambda s: min(abs(s.bbox.x1 - new_x0), abs(s.bbox.x0 - matched_frac.bbox.x1)),
+                    )
+                    new_y0, new_y1 = closest_adj.bbox.y0, closest_adj.bbox.y1
+                matched_frac.bbox = BoundingBox(
+                    page_number=page_number,
+                    x0=new_x0,
+                    y0=new_y0,
+                    x1=matched_frac.bbox.x1,
+                    y1=new_y1,
+                )
+                consumed_rad_ids.add(id(r))
+
+        surviving_spans = [
+            sp for sp in working_spans if id(sp) not in consumed_span_ids
+        ]
+        unconsumed_bars = [b for b in bars if id(b) not in consumed_bar_ids]
+        unconsumed_rads = [r for r in rads if id(r) not in consumed_rad_ids]
+
+        return surviving_spans, {
+            "unconsumed_bars": unconsumed_bars,
+            "unconsumed_rads": unconsumed_rads,
+            "ambiguous_boxes": ambiguous_boxes,
+        }
 
     def normalize_math_to_unicode(
         self, text: str, had_detached_katex: bool = False
@@ -514,7 +1104,19 @@ class MathExtractor:
             working = working[: m.start()] + replacement + working[m.end() :]
 
         # 6. Standardize binary minus between numbers/variables to Unicode minus (−) when appropriate
-        working = re.sub(r"(?<=[0-9a-zA-Z⁰¹²³⁴⁵⁶⁷⁸⁹\)])\s+-\s+(?=[0-9a-zA-Z√\(])", " − ", working)
+        working = re.sub(r"(?<=[0-9a-zA-Z⁰¹²³⁴⁵⁶⁷⁸⁹θ\)])\s*-\s+(?=[0-9a-zA-Z√\(])", " − ", working)
+        working = re.sub(r"(?<=[0-9a-zA-Z⁰¹²³⁴⁵⁶⁷⁸⁹θ\)])\s+-\s*(?=[0-9a-zA-Z√\(])", " − ", working)
+        working = re.sub(r"(?<=\))\s*-\s*(?=\()", " − ", working)
+
+        # 7. Standardize trig-power argument spacing (e.g. cosec²θ -> cosec² θ) and coefficient-radical spacing (2 √2 -> 2√2)
+        working = re.sub(
+            r"\b(sin|cos|tan|cot|sec|cosec|csc)([²³⁴⁵⁶⁷⁸⁹⁰¹]+)\s*(?=[θαβγA-Za-z])",
+            r"\1\2 ",
+            working,
+        )
+        working = re.sub(r"(?<=\d)\s+√", "√", working)
+        working = re.sub(r"(?<=[A-Za-z\u0900-\u097F:\+=−])(?=√)", " ", working)
+        working = re.sub(r"\(\s+√", "(√", working)
 
         has_math = bool(MATH_DETECTION_RE.search(working)) or bool(raw_fragments)
 

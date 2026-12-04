@@ -23,6 +23,7 @@ from typing import List, Optional, Tuple
 from config import PipelineConfig
 from core.math_extractor import MathExtractor
 from core.rich_text_detector import RichTextDetector
+from core.text_extractor import TextExtractor
 from models.extracted_question import ExtractedQuestion, LanguageMode
 
 RESIDUAL_LATEX_COMMAND_RE = re.compile(r"\\[a-zA-Z]+")
@@ -80,8 +81,13 @@ class SanitizerFormatter:
         if RESIDUAL_LATEX_COMMAND_RE.search(working) or "$" in working:
             warnings.append("Residual LaTeX syntax detected after Unicode normalization.")
 
-        # 5. Clean whitespace
-        lines = [MULTI_SPACE_RE.sub(" ", ln).strip() for ln in working.splitlines()]
+        # 5. Clean whitespace and enforce Devanagari<->digit/% and blank spacing (ADR-006)
+        lines = [
+            TextExtractor.normalize_bilingual_and_blank_spacing(
+                MULTI_SPACE_RE.sub(" ", ln).strip()
+            )
+            for ln in working.splitlines()
+        ]
         working = "\n".join(ln for ln in lines if ln)
 
         return working, warnings

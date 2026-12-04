@@ -324,22 +324,27 @@ class OptionParser:
                 continue
             matches = list(INLINE_MULTI_OPTIONS_RE.finditer(txt))
             if len(matches) >= 2:
+                filtered_matches: List[re.Match[str]] = []
                 markers: List[str] = []
-                valid = True
                 for m in matches:
                     raw_m = (m.group(1) or m.group(2) or "").upper()
                     if not allow_numeric_markers and raw_m.isdigit():
-                        valid = False
-                        break
+                        continue
                     oid = OPTION_INDEX_TO_ID.get(raw_m)
                     if not oid:
-                        valid = False
-                        break
+                        continue
+                    filtered_matches.append(m)
                     markers.append(oid)
-                if valid:
-                    x0s = self._resolve_inline_marker_x0_positions(ln, matches, markers)
-                    for oid, mx0 in zip(markers, x0s):
-                        discovered.append((ln.page_number, ln.bbox.y0, oid, mx0, ln.bbox.x1))
+                if len(filtered_matches) >= 2:
+                    idxs = [ALL_ORDERED_OPTION_IDS.index(oid) for oid in markers]
+                    if all(idxs[i + 1] > idxs[i] for i in range(len(idxs) - 1)):
+                        x0s = self._resolve_inline_marker_x0_positions(
+                            ln, filtered_matches, markers
+                        )
+                        for oid, mx0 in zip(markers, x0s):
+                            discovered.append(
+                                (ln.page_number, ln.bbox.y0, oid, mx0, ln.bbox.x1)
+                            )
                 continue
 
             m_s = SINGLE_OPTION_LINE_RE.match(txt)
@@ -896,11 +901,11 @@ class OptionParser:
                 and (raw_y0 - 4.5) <= ((r.y0 + r.y1) / 2.0) <= (raw_y1 + 4.5)
             ]
 
-            # Also detect stacked 2D fraction when multiple vertical KaTeX/zero-width tiers exist in the option column
+            # Also detect stacked 2D fraction when multiple vertical uncollapsed zero-width tiers exist in the option column
             distinct_y_tiers = len({round(ln.bbox.y0 / 4.0) for ln in pg_lines if ln.text.strip()})
             has_multi_tier_fraction = bool(
                 len(opt_bars) > 0
-                or (distinct_y_tiers >= 2 and (had_opt_katex or had_zero_width) and col_bounds is not None)
+                or (distinct_y_tiers >= 2 and had_zero_width and col_bounds is not None)
             )
             has_unrendered_vec = bool(
                 len(opt_bars) > 0 or len(opt_rads) > 0 or has_multi_tier_fraction
@@ -1067,6 +1072,7 @@ class OptionParser:
                     if (
                         (dev_re.match(p_last) and lat_re.match(c_first))
                         or (lat_re.match(p_last) and dev_re.match(c_first))
+                        or self.text_extractor.needs_script_or_blank_boundary_space(p_last, c_first)
                     ):
                         if not prev_text.endswith(" ") and not chunk.startswith(" "):
                             needs_space = True
@@ -1161,19 +1167,26 @@ class OptionParser:
         sits `7pt` lower on the next line), uses the unified 4-column bounds so `(B)` ends strictly at `(C)`'s `x0`.
         """
         txt = line.text.strip()
-        matches = list(INLINE_MULTI_OPTIONS_RE.finditer(txt))
-        if len(matches) < 2:
+        raw_matches = list(INLINE_MULTI_OPTIONS_RE.finditer(txt))
+        if len(raw_matches) < 2:
             return [], []
 
+        matches: List[re.Match[str]] = []
         extracted_markers: List[str] = []
-        for m in matches:
+        for m in raw_matches:
             raw_marker = (m.group(1) or m.group(2) or "").upper()
             if not allow_numeric_markers and raw_marker.isdigit():
-                return [], []
+                # ADR-005 (BUG-P1-01): Skip spurious numeric markers inside parenthetical Hindi/English
+                # text like `(केवल 2)` instead of aborting the entire option row!
+                continue
             opt_id = OPTION_INDEX_TO_ID.get(raw_marker)
             if not opt_id:
-                return [], []
+                continue
+            matches.append(m)
             extracted_markers.append(opt_id)
+
+        if len(matches) < 2:
+            return [], []
 
         indices = [ALL_ORDERED_OPTION_IDS.index(oid) for oid in extracted_markers]
         if any(indices[i + 1] <= indices[i] for i in range(len(indices) - 1)):

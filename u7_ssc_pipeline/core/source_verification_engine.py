@@ -452,11 +452,7 @@ class SourceVerificationEngine:
         has_pua_glyphs = bool(PUA_UNMAPPED_RE.search(combined_all))
         has_zero_width_in_final = "\u200b" in combined_all
 
-        has_stem_vector_primitives = bool(
-            question.has_unrendered_vector_math
-            or question.vector_radical_count > 0
-            or question.vector_fraction_bar_count > 0
-        )
+        has_stem_vector_primitives = bool(question.has_unrendered_vector_math)
         has_question_math_crop = bool(
             question.image_url
             or any(
@@ -520,7 +516,11 @@ class SourceVerificationEngine:
             review_warnings.append(
                 f"Q{question.question_number}: Stem contains vector math primitives (radicals={question.vector_radical_count}, fraction_bars={question.vector_fraction_bar_count}) with unverified image crop; mandatory NEEDS_REVIEW."
             )
-        if question.has_zero_width_math_artifact and not question.is_visual_verified:
+        if (
+            question.has_zero_width_math_artifact
+            and question.has_unrendered_vector_math
+            and not question.is_visual_verified
+        ):
             review_warnings.append(
                 f"Q{question.question_number}: Source contained zero-width (\\u200b) KaTeX math artifact requiring visual verification (NEEDS_REVIEW)."
             )
@@ -574,11 +574,16 @@ class SourceVerificationEngine:
         # ---------------------------------------------------------------------
         has_forbidden_html = bool(HTML_UNDERLINE_OR_TAG_RE.search(combined_all))
         raw_had_underline = bool(
-            re.search(r"<(?:u|ins)\b|\[underline:|__\w+__", question.raw_text_en, re.IGNORECASE)
+            re.search(
+                r"<(?:u|ins)\b|\[underline:|(?<!_)__(?!_)[^_\n]+?(?<!_)__(?!_)",
+                question.raw_text_en,
+                re.IGNORECASE,
+            )
             or "underline" in question.rich_formatting_markers
         )
         extracted_has_underline = bool(
-            "[underline:" in combined_all or re.search(r"__[^_]+__", combined_all)
+            "[underline:" in combined_all
+            or re.search(r"(?<!_)__(?!_)[^_\n]+?(?<!_)__(?!_)", combined_all)
         )
         formatting_preserved = (not raw_had_underline) or extracted_has_underline
         formatting_ok = (not has_forbidden_html) and formatting_preserved

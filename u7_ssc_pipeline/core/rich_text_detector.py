@@ -22,6 +22,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Tuple
 
+from core.math_extractor import SUBSCRIPT_MAP, SUPERSCRIPT_MAP
+from core.text_extractor import TextExtractor
 from models.extracted_question import BoundingBox, RichTextSpan
 
 HTML_BOLD_RE = re.compile(r"<(?:b|strong)>(.*?)</(?:b|strong)>", re.IGNORECASE | re.DOTALL)
@@ -122,9 +124,16 @@ class RichTextDetector:
         text baseline rather than setting a font underline flag. This method inspects
         vector horizontal segments and marks overlapping spans as `is_underlined=True`
         or `is_strikethrough=True`.
+        Never marks fill-in-the-blank underscore/dot spans (`______`) as underlined.
         """
         updated: List[RichTextSpan] = []
         for sp in spans:
+            if re.fullmatch(r"[_\.\s]+", sp.text or ""):
+                sp.is_underlined = False
+                sp.is_strikethrough = False
+                updated.append(sp)
+                continue
+
             is_u = sp.is_underlined
             is_s = sp.is_strikethrough
             sp_mid_y = (sp.bbox.y0 + sp.bbox.y1) / 2.0
@@ -159,52 +168,126 @@ class RichTextDetector:
         """
         Serialize a sequence of `RichTextSpan` objects into U7 Flutter-compatible text
         and return `(formatted_text, detected_markers)`.
+        Enforces ADR-006 (`BUG-P1-02`):
+        1. Preserves boundary whitespace baked inside spans (`'वस्तु '`, `' रुपये'`, `' ______ '`)
+           and inserts a space across Devanagari <-> Digit/% and Word <-> Blank transitions even
+           when `sp.bbox.x0 - prev_x1 <= 2.0pt`.
+        2. Coalesces contiguous spans sharing identical `(is_bold, is_underlined, is_strikethrough)`
+           style tuples (including internal spaces between same-styled words) before wrapping once,
+           eliminating fragmented `**i****n** **high**` and `**__p__****__e__**` tokens.
         """
         if not spans:
             return "", []
 
-        chunks: List[str] = []
+        StyleTuple = Tuple[bool, bool, bool]
+        PLAIN_STYLE: StyleTuple = (False, False, False)
+        # List of [text_piece, Optional[StyleTuple]]; None style represents a neutral space separator
+        tokens: List[List[Any]] = []
         detected: List[str] = []
         prev_x1: float | None = None
+        prev_had_trailing_space = False
+        prev_last_char = ""
+
+        def _append_space() -> None:
+            if tokens and tokens[-1][0] != " ":
+                tokens.append([" ", None])
 
         for sp in spans:
             raw = sp.text
             if not raw:
                 continue
-            lead_space = ""
-            if (
-                prev_x1 is not None
-                and (sp.bbox.x0 - prev_x1) > 2.0
-                and chunks
-                and not chunks[-1].endswith(" ")
-                and not raw.startswith(" ")
-            ):
-                lead_space = " "
+            if sp.is_superscript:
+                raw = raw.translate(SUPERSCRIPT_MAP)
+            elif sp.is_subscript:
+                raw = raw.translate(SUBSCRIPT_MAP)
 
-            core = raw.strip()
+            has_lead_ws = bool(raw[:1].isspace())
+            has_trail_ws = bool(raw[-1:].isspace())
+            core = re.sub(r"[ \t]+", " ", raw.strip())
+
             if not core:
-                chunks.append(raw)
-                prev_x1 = sp.bbox.x1
+                if has_lead_ws or has_trail_ws:
+                    _append_space()
+                    prev_had_trailing_space = True
+                prev_x1 = max(prev_x1, sp.bbox.x1) if prev_x1 is not None else sp.bbox.x1
                 continue
 
-            formatted = core
-            if sp.is_strikethrough:
-                formatted = self._wrap_strike(formatted)
-                if "strike" not in detected:
-                    detected.append("strike")
-            if sp.is_underlined:
-                formatted = self._wrap_underline(formatted)
-                if "underline" not in detected:
-                    detected.append("underline")
-            if sp.is_bold:
-                formatted = self._wrap_bold(formatted)
-                if "bold" not in detected:
-                    detected.append("bold")
+            first_char = core[0]
+            need_sep = False
+            if tokens:
+                if prev_had_trailing_space or has_lead_ws:
+                    need_sep = True
+                elif prev_x1 is not None and (sp.bbox.x0 - prev_x1) > 2.0:
+                    need_sep = True
+                elif prev_last_char and TextExtractor.needs_script_or_blank_boundary_space(
+                    prev_last_char, first_char
+                ):
+                    need_sep = True
 
-            chunks.append(f"{lead_space}{formatted}")
-            prev_x1 = sp.bbox.x1
+            if need_sep:
+                _append_space()
 
-        full = "".join(chunks).strip()
+            is_blank_token = bool(re.fullmatch(r"[_\.]+", core))
+            style: StyleTuple = (
+                PLAIN_STYLE
+                if is_blank_token
+                else (bool(sp.is_bold), bool(sp.is_underlined), bool(sp.is_strikethrough))
+            )
+            tokens.append([core, style])
+
+            prev_x1 = max(prev_x1, sp.bbox.x1) if prev_x1 is not None else sp.bbox.x1
+            prev_had_trailing_space = has_trail_ws
+            prev_last_char = core[-1]
+
+        # Resolve neutral space tokens: if a space sits strictly between two tokens that share
+        # the exact same non-plain style (e.g. 'in' + ' ' + 'high' + ' ' + 'spirits'), include
+        # the space inside the styled run so we emit `**in high spirits**`; otherwise keep the
+        # space outside the style markers as PLAIN_STYLE.
+        for idx, tok in enumerate(tokens):
+            if tok[1] is None:
+                left_style = tokens[idx - 1][1] if idx > 0 else PLAIN_STYLE
+                right_style = tokens[idx + 1][1] if (idx + 1) < len(tokens) else PLAIN_STYLE
+                if (
+                    left_style is not None
+                    and left_style == right_style
+                    and left_style != PLAIN_STYLE
+                ):
+                    tok[1] = left_style
+                else:
+                    tok[1] = PLAIN_STYLE
+
+        # Coalesce adjacent tokens with identical StyleTuple
+        coalesced: List[Tuple[str, StyleTuple]] = []
+        for text_piece, st in tokens:
+            st_tuple: StyleTuple = st if st is not None else PLAIN_STYLE
+            if coalesced and coalesced[-1][1] == st_tuple:
+                coalesced[-1] = (coalesced[-1][0] + text_piece, st_tuple)
+            else:
+                coalesced.append((text_piece, st_tuple))
+
+        chunks: List[str] = []
+        for segment_text, (is_b, is_u, is_s) in coalesced:
+            if not segment_text:
+                continue
+            if (is_b or is_u or is_s) and segment_text.strip():
+                formatted = segment_text
+                if is_s:
+                    formatted = self._wrap_strike(formatted)
+                    if "strike" not in detected:
+                        detected.append("strike")
+                if is_u:
+                    formatted = self._wrap_underline(formatted)
+                    if "underline" not in detected:
+                        detected.append("underline")
+                if is_b:
+                    formatted = self._wrap_bold(formatted)
+                    if "bold" not in detected:
+                        detected.append("bold")
+                chunks.append(formatted)
+            else:
+                chunks.append(segment_text)
+
+        full = TextExtractor.normalize_bilingual_and_blank_spacing("".join(chunks).strip())
         full, blank_detected = self.normalize_fill_in_the_blanks(full)
         if blank_detected and "fill_in_the_blank" not in detected:
             detected.append("fill_in_the_blank")

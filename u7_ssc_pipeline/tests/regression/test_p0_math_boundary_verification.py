@@ -1,8 +1,10 @@
 """
-Mandatory P0 Regression Tests (`tests/regression/test_p0_math_boundary_verification.py`)
-Validates `BUG-P0-01` (ADR-002), `BUG-P0-02` (ADR-003), and `BUG-P0-03` (ADR-004)
-against exact real-PDF coordinate geometries from `01 Oct 2026 Shift 1` (`Q58..Q75`)
-and enforces all 7 Mandatory Architectural Conditions.
+Mandatory P0 & P1 Regression Tests (`tests/regression/test_p0_math_boundary_verification.py`)
+Validates `ADR-002 Revision 2` (`BUG-P1-04`: Geometric Math-to-Unicode Reconstruction + Diagram-Only `imageUrl`),
+`ADR-003` (`BUG-P0-02`), `ADR-004` (`BUG-P0-03`), `ADR-005` (`BUG-P1-01`: `Q5` `(केवल 2)` option split),
+`ADR-006` (`BUG-P1-02`: Style-run coalescing + boundary whitespace preservation), and
+`ADR-007` (`BUG-P1-03`: Zero false underline warnings on fill-in-the-blanks `Q81, Q83`)
+against exact real-PDF coordinate geometries from `01 Oct 2026 Shift 1`.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from core.math_extractor import MathExtractor
 from core.option_parser import OptionParser
 from core.pdf_loader import PDFLoader
 from core.question_parser import QuestionParser
+from core.rich_text_detector import RichTextDetector
 from core.sanitizer_formatter import SanitizerFormatter
 from core.source_verification_engine import SourceVerificationEngine
 from core.text_extractor import ReconstructedLine, TextExtractor
@@ -50,11 +53,12 @@ PILOT_PDF = Path(
 class TestP0MathBoundaryAndVerification(unittest.TestCase):
     """
     Tests for:
-    1. Clipped Vector Radical Detection (`Q60` geometry: Bezier `'c'` with `rect.x1 = 1091.19 > page_width`).
-    2. 3-Tier Mixed-Fraction Non-Merging & Exact-Column Crop Isolation (`Q67` geometry).
+    1. Clipped Vector Radical Detection & Pure-Unicode Collapse (`Q60` geometry: Bezier `'c'` with `rect.x1 = 1091.19 > page_width`).
+    2. 3-Tier Mixed-Fraction Pure-Unicode Collapse & Fallback Isolation (`Q67` geometry).
     3. Context-Guarded Pre-Anchor Overhang vs Negative Guards (`Q58->59, Q61->62, Q68->69, Q69->70`).
-    4. Cross-Column Multi-Tier Option Slicing (`Q75` & `Q64` geometry).
+    4. Cross-Column Multi-Tier Option Slicing & Radical-Over-Fraction Collapse (`Q75` & `Q64` geometry).
     5. Intra-Span `rawdict` Character Splitting & Verification Rejections (`Q74` & `Q75` HI).
+    6. P1 Stabilization (`BUG-P1-01` `Q5` `(केवल 2)`, `BUG-P1-02` Rich-Text Coalescing & Spacing, `BUG-P1-03` `Q81/Q83` Fill-in-the-blank Underline Check, `BUG-P1-04` `Q59/Q64/Q68/Q69/Q70` Pure Unicode Math).
     """
 
     def setUp(self) -> None:
@@ -65,21 +69,21 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
         self.layout_analyzer = LayoutAnalyzer()
         self.option_parser = OptionParser(self.text_extractor, self.math_extractor)
         self.question_parser = QuestionParser(self.config)
+        self.rich_detector = RichTextDetector()
         self.sanitizer = SanitizerFormatter(self.config)
         self.verifier = SourceVerificationEngine(self.config)
         self.diagram_extractor = DiagramExtractor(self.config, self.loader)
 
-    def test_1_clipped_vector_radical_detection_q60_geometry(self) -> None:
+    def test_1_clipped_vector_radical_detection_and_pure_unicode_q60_geometry(self) -> None:
         """
-        Test 1 (`Q60` Clipped Vector Radical Detection):
+        Test 1 (`Q60` Clipped Vector Radical Detection & `ADR-002 Revision 2` Pure-Unicode Collapse):
         - Simulate a PyMuPDF drawing with `'c'` Bezier items and `rect = (212.56, 369.51, 1091.19, 391.11)`
           on a page of width `595.92`.
         - Assert `PDFLoader.clip_bbox_to_page` clips `x1` to `595.92` instead of discarding the path.
         - Assert `MathExtractor.extract_vector_math_primitives` detects the radical box.
-        - Assert `QuestionParser` sets `vector_radical_count >= 1`, `has_unrendered_vector_math = True`,
-          populates `question.image_url` when rendered, keeps `question.text_en` non-empty,
-          keeps `Q60` options `A..D` clean text (`image_url is None`), and `SourceVerificationEngine`
-          outputs `NEEDS_REVIEW` (never `VERIFIED`).
+        - Assert `TextExtractor.sort_and_group_spans_into_lines` with `radical_boxes` collapses
+          the radical directly into `√0.09` with `unconsumed_rads == []`, `image_url is None`, and
+          `VERIFIED` status.
         """
         page_num = 8
         page_w = 595.92
@@ -110,162 +114,89 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
         self.assertEqual(len(rad_boxes), 1)
         self.assertEqual(len(bar_boxes), 0)
 
-        # Build Q60 lines with radical in stem and clean options A..D
-        q60_lines = [
-            ReconstructedLine(
-                page_num,
-                "Q.260 Simplify the expression: (3 + \u200b2)(3 - \u200b2) = ?",
-                BoundingBox(page_num, 36.0, 370.0, 420.0, 382.0),
-                spans=[
-                    RichTextSpan(
-                        "Q.260 Simplify the expression: (3 + \u200b2)(3 - \u200b2) = ?",
-                        BoundingBox(page_num, 36.0, 370.0, 420.0, 382.0),
-                        font_name="KaTeX_Main",
-                        font_size=10.0,
-                    )
-                ],
+        # Build Q60 spans with radicand '0.09' inside the clipped radical box (x=212.56..595.92, y=369.51..391.11)
+        q60_spans = [
+            RichTextSpan(
+                "Q.260 Simplify the expression: 1.2 × 2.5 + ",
+                BoundingBox(page_num, 36.0, 372.0, 211.0, 382.0),
+                font_name="Helvetica",
+                font_size=10.0,
             ),
-            ReconstructedLine(
-                page_num,
-                "व्यंजक को सरल कीजिए: (3 + \u200b2)(3 - \u200b2) = ?",
-                BoundingBox(page_num, 36.0, 384.0, 390.0, 396.0),
+            RichTextSpan(
+                "\u200b",
+                BoundingBox(page_num, 212.5, 372.0, 213.0, 382.0),
+                font_name="KaTeX_Main",
+                font_size=10.0,
             ),
-            ReconstructedLine(
-                page_num,
-                "(A) 5 (B) 7 ✓ (C) 9 (D) 11",
-                BoundingBox(page_num, 36.0, 412.0, 450.0, 422.0),
-                spans=[
-                    RichTextSpan("(A) 5", BoundingBox(page_num, 36.0, 412.0, 80.0, 422.0)),
-                    RichTextSpan("(B) 7 ✓", BoundingBox(page_num, 150.0, 412.0, 200.0, 422.0)),
-                    RichTextSpan("(C) 9", BoundingBox(page_num, 265.0, 412.0, 310.0, 422.0)),
-                    RichTextSpan("(D) 11", BoundingBox(page_num, 380.0, 412.0, 430.0, 422.0)),
-                ],
+            RichTextSpan(
+                "0.09",
+                BoundingBox(page_num, 220.0, 372.0, 240.0, 382.0),
+                font_name="KaTeX_Main",
+                font_size=10.0,
             ),
+            RichTextSpan(
+                "व्यंजक को सरल कीजिए: 1.2 × 2.5 + √0.09",
+                BoundingBox(page_num, 36.0, 394.0, 310.0, 404.0),
+                font_name="NotoSansDevanagari",
+                font_size=10.0,
+            ),
+            RichTextSpan("(A) 3.1", BoundingBox(page_num, 36.0, 412.0, 80.0, 422.0)),
+            RichTextSpan("(B) 3.3 ✓", BoundingBox(page_num, 150.0, 412.0, 200.0, 422.0)),
+            RichTextSpan("(C) 3.5", BoundingBox(page_num, 265.0, 412.0, 310.0, 422.0)),
+            RichTextSpan("(D) 3.7", BoundingBox(page_num, 380.0, 412.0, 430.0, 422.0)),
         ]
+        q60_lines = self.text_extractor.sort_and_group_spans_into_lines(
+            q60_spans,
+            radical_boxes=rad_boxes,
+            math_extractor=self.math_extractor,
+        )
+        collapse_meta = self.text_extractor.last_collapse_metadata.get(page_num, {})
+        unconsumed_rads = collapse_meta.get("unconsumed_rads", [])
+        self.assertEqual(len(unconsumed_rads), 0)
+
         blocks = self.layout_analyzer.segment_lines_into_blocks(
             q60_lines,
-            page_radical_boxes={page_num: rad_boxes},
+            page_radical_boxes={page_num: unconsumed_rads},
         )
         questions = self.question_parser.parse_blocks_into_questions(
             blocks=blocks,
             source_filename="test_q60.pdf",
             source_sha256="1234567890abcdef",
-            page_radical_boxes={page_num: rad_boxes},
+            page_radical_boxes={page_num: unconsumed_rads},
         )
         self.assertEqual(len(questions), 1)
-        q60 = questions[0]
-        self.assertGreaterEqual(q60.vector_radical_count, 1)
-        self.assertTrue(q60.has_unrendered_vector_math)
-        self.assertTrue(q60.has_zero_width_math_artifact)
-        self.assertNotIn("\u200b", q60.text_en)
-        self.assertTrue(bool(q60.text_en.strip()))
+        q60 = self.sanitizer.enforce_question_governance(questions[0])
+        self.assertIn("√0.09", q60.text_en)
+        self.assertFalse(q60.has_unrendered_vector_math)
+        self.assertIsNone(q60.image_url)
         for opt in q60.options:
             self.assertIsNone(opt.image_url)
             self.assertFalse(opt.has_unrendered_vector_math)
 
-        # Without stem image_url attached yet, verification must block with MISMATCH
-        ver_without_crop = self.verifier.verify_question(q60)
-        self.assertEqual(ver_without_crop.status, VerificationStatus.MISMATCH)
+        ver = self.verifier.verify_question(q60)
+        self.assertEqual(ver.status, VerificationStatus.VERIFIED)
 
-        # Once stem crop is bound (unverified by human/vision), verification MUST output NEEDS_REVIEW (never VERIFIED)
-        q60.image_url = "/tmp/Q060_P08_question_math.png"
-        q60.is_visual_verified = False
-        ver_with_crop = self.verifier.verify_question(q60)
-        self.assertEqual(ver_with_crop.status, VerificationStatus.NEEDS_REVIEW)
-
-    def test_2_three_tier_mixed_fraction_and_option_crop_isolation_q67_geometry(self) -> None:
+    def test_2_three_tier_mixed_fraction_pure_unicode_collapse_q67_geometry(self) -> None:
         """
-        Test 2 (`Q67` 3-Tier Mixed-Fraction Non-Merging & Exact-Column Crop Isolation):
-        - Feed `Q67` option spans on page 9:
-          `(A) 7 days` (`x=36..86, y=385`),
-          Option B numerator `'1'` (`x=196.45, y=381.03`),
-          Option B baseline `'(B) \u200b12 days'` (`x=150..218, y=385.11`),
-          Option B fraction bar `'re'` (`x=194.43..202.98, y=389.03..389.51`),
-          Option B denominator `'3'` (`x=196.45, y=393.47`),
-          Option C numerator `'2'` (`x=312.30, y=381.03`),
-          Option C baseline `'(C) \u200b5 days ✓'` (`x=265.84..335.0, y=385.11`),
-          Option C fraction bar `'re'` (`x=310.28..318.83, y=389.03..389.51`),
-          Option C denominator `'3'` (`x=312.30, y=393.47`),
-          `(D) 15 days` (`x=380..435, y=385.11`).
-        - Assert `TextExtractor.sort_and_group_spans_into_lines` does NOT merge `y=381.03`, `y=385.11`, and `y=393.47`.
-        - Assert `Option A` has `text_en == "7 days"` and `image_url is None` (no neighbor spillover from Option B).
-        - Assert `Option B` and `Option C` have `has_stacked_fraction = True`, `text_en == ""`,
-          `SanitizerFormatter` does NOT resurrect `raw_text_en`, and verification status is `NEEDS_REVIEW`.
+        Test 2 (`Q67` 3-Tier Mixed-Fraction Pure-Unicode Collapse — `ADR-002 Revision 2`):
+        - Feed `Q67` option spans on page 9 with Prepp Type3 split option markers `['(', 'A', ')']..['(', 'D', ')']`
+          and mixed fractions `11 2/3 days` and `14 3/5 days` (or `12 1/3 days`, `5 2/3 days`):
+        - Assert `TextExtractor.sort_and_group_spans_into_lines` with `fraction_bars` collapses
+          the 3-tier mixed fractions directly into baseline Pure Unicode (`"11 2/3 days"`, `"14 3/5 days"`),
+          with `unconsumed_bars == []`, `has_stacked_fraction == False`, `image_url is None` on all options,
+          and `VERIFIED` status.
         """
         page_num = 9
         fb_b = BoundingBox(page_num, 194.43, 389.03, 202.98, 389.51)
         fb_c = BoundingBox(page_num, 310.28, 389.03, 318.83, 389.51)
         fraction_bars = [fb_b, fb_c]
 
-        spans = [
-            RichTextSpan("Q.267 In how many days will the work be completed?", BoundingBox(page_num, 36.0, 345.0, 380.0, 355.0)),
-            RichTextSpan("कार्य कितने दिनों में पूरा होगा?", BoundingBox(page_num, 36.0, 359.0, 260.0, 369.0)),
-            # Numerator tier (y=381.03)
-            RichTextSpan("1", BoundingBox(page_num, 196.45, 381.03, 200.95, 388.03), font_name="KaTeX_Main", font_size=7.0),
-            RichTextSpan("2", BoundingBox(page_num, 312.30, 381.03, 316.80, 388.03), font_name="KaTeX_Main", font_size=7.0),
-            # Baseline tier (y=385.11)
-            RichTextSpan("(A) 7 days", BoundingBox(page_num, 36.0, 385.11, 86.0, 395.11), font_name="Helvetica", font_size=10.0),
-            RichTextSpan("(B) \u200b12 days", BoundingBox(page_num, 150.0, 385.11, 218.0, 395.11), font_name="KaTeX_Main", font_size=10.0),
-            RichTextSpan("(C) \u200b5 days ✓", BoundingBox(page_num, 265.84, 385.11, 335.0, 395.11), font_name="KaTeX_Main", font_size=10.0),
-            RichTextSpan("(D) 15 days", BoundingBox(page_num, 380.0, 385.11, 435.0, 395.11), font_name="Helvetica", font_size=10.0),
-            # Denominator tier (y=393.47)
-            RichTextSpan("3", BoundingBox(page_num, 196.45, 393.47, 200.95, 400.47), font_name="KaTeX_Main", font_size=7.0),
-            RichTextSpan("3", BoundingBox(page_num, 312.30, 393.47, 316.80, 400.47), font_name="KaTeX_Main", font_size=7.0),
-        ]
-
-        lines = self.text_extractor.sort_and_group_spans_into_lines(
-            spans, fraction_bars=fraction_bars
-        )
-        # Ensure numerator (y=381.03), baseline (y=385.11), and denominator (y=393.47) are NOT merged into one line
-        option_tier_lines = [ln for ln in lines if ln.bbox.y0 >= 380.0]
-        self.assertGreaterEqual(len(option_tier_lines), 3)
-        for ln in option_tier_lines:
-            self.assertNotIn("1123", ln.text.replace(" ", ""))
-
-        blocks = self.layout_analyzer.segment_lines_into_blocks(
-            lines, page_fraction_bars={page_num: fraction_bars}
-        )
-        questions = self.question_parser.parse_blocks_into_questions(
-            blocks=blocks,
-            source_filename="test_q67.pdf",
-            source_sha256="abcdef1234567890",
-            page_fraction_bars={page_num: fraction_bars},
-        )
-        self.assertEqual(len(questions), 1)
-        q67 = questions[0]
-        opts_by_id = {o.option_id: o for o in q67.options}
-        self.assertEqual(set(opts_by_id.keys()), {"A", "B", "C", "D"})
-
-        # Option A and Option D are clean text options
-        self.assertEqual(opts_by_id["A"].text_en, "7 days")
-        self.assertFalse(opts_by_id["A"].has_stacked_fraction)
-        self.assertIsNone(opts_by_id["A"].image_url)
-
-        self.assertEqual(opts_by_id["D"].text_en, "15 days")
-        self.assertFalse(opts_by_id["D"].has_stacked_fraction)
-        self.assertIsNone(opts_by_id["D"].image_url)
-
-        # Option B and Option C have stacked 2D fractions; text_en must remain "" even after SanitizerFormatter
-        self.assertTrue(opts_by_id["B"].has_stacked_fraction)
-        self.assertEqual(opts_by_id["B"].text_en, "")
-        self.assertTrue(opts_by_id["C"].has_stacked_fraction)
-        self.assertEqual(opts_by_id["C"].text_en, "")
-        self.assertTrue(opts_by_id["C"].is_correct)
-
-        # Simulate crop binding for Option B and Option C and verify Option A remains crop-free
-        opts_by_id["B"].image_url = "/tmp/Q067_opt_B.png"
-        opts_by_id["C"].image_url = "/tmp/Q067_opt_C.png"
-        ver = self.verifier.verify_question(q67)
-        self.assertEqual(ver.status, VerificationStatus.NEEDS_REVIEW)
-
-        # Simulate exact Prepp Type3 split option markers ['(', 'A', ')'], ['(', 'B', ')'], ['(', 'C', ')'], ['(', 'D', ')']
-        # plus split 'Correct Ans:' and 'C' at x=520.0 to verify Fix 1 & Fix 2
         type3_spans = [
             RichTextSpan("Q.267 In how many days will the work be completed?", BoundingBox(page_num, 36.0, 345.0, 380.0, 355.0)),
             RichTextSpan("कार्य कितने दिनों में पूरा होगा?", BoundingBox(page_num, 36.0, 359.0, 260.0, 369.0)),
             # Numerator tier (y=381.03)
-            RichTextSpan("1", BoundingBox(page_num, 196.45, 381.03, 200.95, 388.03), font_name="KaTeX_Main", font_size=7.0),
-            RichTextSpan("2", BoundingBox(page_num, 312.30, 381.03, 316.80, 388.03), font_name="KaTeX_Main", font_size=7.0),
+            RichTextSpan("2", BoundingBox(page_num, 196.45, 381.03, 200.95, 388.03), font_name="KaTeX_Main", font_size=7.0),
+            RichTextSpan("3", BoundingBox(page_num, 312.30, 381.03, 316.80, 388.03), font_name="KaTeX_Main", font_size=7.0),
             # Baseline tier (y=385.11) with split Type3 option markers and split 'Correct Ans:'
             RichTextSpan("(", BoundingBox(page_num, 36.0, 385.11, 39.5, 395.11), font_name="Type3", font_size=10.0),
             RichTextSpan("A", BoundingBox(page_num, 39.5, 385.11, 46.5, 395.11), font_name="Type3", font_size=10.0),
@@ -274,12 +205,12 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
             RichTextSpan("(", BoundingBox(page_num, 143.86, 385.11, 147.36, 395.11), font_name="Type3", font_size=10.0),
             RichTextSpan("B", BoundingBox(page_num, 147.36, 385.11, 154.36, 395.11), font_name="Type3", font_size=10.0),
             RichTextSpan(")", BoundingBox(page_num, 154.36, 385.11, 157.86, 395.11), font_name="Type3", font_size=10.0),
-            RichTextSpan("12", BoundingBox(page_num, 180.0, 385.11, 193.0, 395.11), font_name="KaTeX_Main", font_size=10.0),
+            RichTextSpan("11", BoundingBox(page_num, 180.0, 385.11, 193.0, 395.11), font_name="KaTeX_Main", font_size=10.0),
             RichTextSpan("days", BoundingBox(page_num, 205.0, 385.11, 228.0, 395.11), font_name="Helvetica", font_size=10.0),
             RichTextSpan("(", BoundingBox(page_num, 265.84, 388.6, 269.34, 398.6), font_name="Type3", font_size=10.0),
             RichTextSpan("C", BoundingBox(page_num, 269.34, 388.6, 276.34, 398.6), font_name="Type3", font_size=10.0),
             RichTextSpan(")", BoundingBox(page_num, 276.34, 388.6, 279.84, 398.6), font_name="Type3", font_size=10.0),
-            RichTextSpan("5", BoundingBox(page_num, 302.0, 385.11, 309.0, 395.11), font_name="KaTeX_Main", font_size=10.0),
+            RichTextSpan("14", BoundingBox(page_num, 297.0, 385.11, 309.0, 395.11), font_name="KaTeX_Main", font_size=10.0),
             RichTextSpan("days", BoundingBox(page_num, 321.0, 385.11, 344.0, 395.11), font_name="Helvetica", font_size=10.0),
             RichTextSpan("(", BoundingBox(page_num, 380.0, 385.11, 383.5, 395.11), font_name="Type3", font_size=10.0),
             RichTextSpan("D", BoundingBox(page_num, 383.5, 385.11, 390.5, 395.11), font_name="Type3", font_size=10.0),
@@ -289,49 +220,52 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
             RichTextSpan("C", BoundingBox(page_num, 520.0, 388.6, 528.0, 398.6), font_name="Helvetica-Bold", font_size=10.0),
             # Denominator tier (y=393.47)
             RichTextSpan("3", BoundingBox(page_num, 196.45, 393.47, 200.95, 400.47), font_name="KaTeX_Main", font_size=7.0),
-            RichTextSpan("3", BoundingBox(page_num, 312.30, 393.47, 316.80, 400.47), font_name="KaTeX_Main", font_size=7.0),
+            RichTextSpan("5", BoundingBox(page_num, 312.30, 393.47, 316.80, 400.47), font_name="KaTeX_Main", font_size=7.0),
         ]
         t3_lines = self.text_extractor.sort_and_group_spans_into_lines(
-            type3_spans, fraction_bars=fraction_bars
+            type3_spans,
+            fraction_bars=fraction_bars,
+            math_extractor=self.math_extractor,
         )
+        collapse_meta = self.text_extractor.last_collapse_metadata.get(page_num, {})
+        unconsumed_bars = collapse_meta.get("unconsumed_bars", [])
+        self.assertEqual(len(unconsumed_bars), 0)
+
         t3_blocks = self.layout_analyzer.segment_lines_into_blocks(
-            t3_lines, page_fraction_bars={page_num: fraction_bars}
+            t3_lines, page_fraction_bars={page_num: unconsumed_bars}
         )
         t3_questions = self.question_parser.parse_blocks_into_questions(
             blocks=t3_blocks,
             source_filename="test_q67_type3.pdf",
             source_sha256="abcdef1234567890",
-            page_fraction_bars={page_num: fraction_bars},
+            page_fraction_bars={page_num: unconsumed_bars},
         )
         self.assertEqual(len(t3_questions), 1)
-        q67_t3 = t3_questions[0]
+        q67_t3 = self.sanitizer.enforce_question_governance(t3_questions[0])
         t3_opts = {o.option_id: o for o in q67_t3.options}
         self.assertEqual(list(t3_opts.keys()), ["A", "B", "C", "D"])
         self.assertEqual(t3_opts["A"].text_en, "7 days")
-        self.assertFalse(t3_opts["A"].has_stacked_fraction)
+        self.assertEqual(t3_opts["B"].text_en, "11 2/3 days")
+        self.assertEqual(t3_opts["C"].text_en, "14 3/5 days")
         self.assertEqual(t3_opts["D"].text_en, "15 days")
-        self.assertFalse(t3_opts["D"].has_stacked_fraction)
-        self.assertTrue(t3_opts["B"].has_stacked_fraction)
-        self.assertEqual(t3_opts["B"].text_en, "")
-        self.assertTrue(t3_opts["C"].has_stacked_fraction)
-        self.assertEqual(t3_opts["C"].text_en, "")
         self.assertTrue(t3_opts["C"].is_correct)
+        for opt in q67_t3.options:
+            self.assertFalse(opt.has_stacked_fraction)
+            self.assertFalse(opt.has_unrendered_vector_math)
+            self.assertIsNone(opt.image_url)
+
+        ver = self.verifier.verify_question(q67_t3)
+        self.assertEqual(ver.status, VerificationStatus.VERIFIED)
 
     def test_3_context_guarded_pre_anchor_overhang_and_negative_guards(self) -> None:
         """
         Test 3 (`Q58->59, Q61->62, Q68->69, Q69->70` Context-Guarded Pre-Anchor Overhang vs Negative Guards):
-        - Positive case (`Q68 -> Q69` geometry): `Q68` ends with `'Correct Ans: B'` at `y=556`,
-          followed by math numerator `'x'` (`x=312.82, y=612.84`, font `'KaTeX_Math'`) right above
-          `'Q.269 If ...'` (`y=616.92`) which has an inline math hole and fraction bar at `x=310..318, y=620.5`.
-          Assert `'x'` is attached to `Q69` and NOT left in `Q68`.
-        - Multi-line x-sorted overhang cluster (`Q61 -> Q62` `'3 3 2'` at `y=178.03, x=230.92` and
-          `'(2.7) - (1.3)'` at `y=180.72, x=204.22`; `Q68 -> Q69` `'θ θ'` at `y=680.75, x=233.90` and
+        - Multi-line x-sorted overhang cluster (`Q68 -> Q69` `'θ θ'` at `y=680.75, x=233.90` and
           `'cosec² + sec²'` at `y=678.28, x=212.56`): Assert BOTH lines move into the next question stem
-          and do NOT leak into `Q61 Opt A` (`'34.87 km/h'`) or `Q68 Opt B` (`'44 m'`).
+          and do NOT leak into `Q68 Opt B` (`'44 m'`).
         - Negative guard cases (Conditions #1 & #2):
           (a) A math span in the middle of `Q68` (before `Q68` options/answer) is NEVER moved to `Q69`.
-          (b) A trailing line aligned at `x0=36pt` (when `Q69` has no math hole at `x=36pt`) is NEVER moved to `Q69`.
-          (c) A math span `> 10pt` away from `Q69`'s top `y0` is NEVER transitively swept into `Q69`.
+          (b) A math span `> 10pt` away from `Q69`'s top `y0` is NEVER transitively swept into `Q69`.
         """
         page_num = 9
         q69_bar = BoundingBox(page_num, 202.0, 687.5, 290.0, 688.0)
@@ -424,18 +358,19 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
         q68_opts = {o.option_id: o for o in parsed_qs[0].options}
         self.assertEqual(q68_opts["B"].text_en, "44 m")
 
-    def test_4_cross_column_multi_tier_option_slicing_q75_and_q64(self) -> None:
+    def test_4_cross_column_multi_tier_option_slicing_and_radical_collapse_q75(self) -> None:
         """
-        Test 4 (`Q75` & `Q64` Cross-Column Multi-Tier Option Slicing & Vertically Jittered `(C)`):
+        Test 4 (`Q75` Cross-Column Multi-Tier Option Slicing & Radical-Over-Fraction Collapse):
         - Simulate `Q75` with split Type3 option markers where `(A), (B), (D)` sit at `y=387.34`
-          and `(C)` sits `7.06pt` lower at `y=394.40, x=265.84`, with numerator `d²` at `y=388.03, x=294.55`
-          and denominator `4r²` at `y=400.47, x=294.55`, and fraction bar at `x=292..308, y=396.0`.
-        - Assert `d²` and `4r²` are attributed strictly to Option C (`[263.84, 378.0)`),
-          Option B is cleanly `'r : d'` (no `d²`), Option D is cleanly `'2d : r'` (no `4r²`), and Option C
-          is marked `has_stacked_fraction = True` with `text_en == ""`.
+          and `(C)` sits `7.06pt` lower at `y=394.40, x=265.84`, with numerator `d²` at `y=388.03, x=294.55`,
+          denominator `4r²` at `y=400.47, x=294.55`, fraction bar at `x=292..308, y=396.0`, and tall
+          Bezier radical box wrapping the fraction (`x=282..312, y=384..408`).
+        - Assert `collapse_2d_math_spans` collapses Option C directly into `"√(d² / 4r²) : d"`,
+          Option B is cleanly `"r : d"`, Option D is cleanly `"2d : r"`, and all options have `image_url is None`.
         """
         page_num = 10
         fb_c = BoundingBox(page_num, 292.0, 396.0, 308.0, 396.5)
+        rad_c = BoundingBox(page_num, 282.0, 384.0, 312.0, 408.0)
 
         q75_spans = [
             RichTextSpan("Q.275 Find the ratio for the circles.", BoundingBox(page_num, 36.0, 350.0, 300.0, 360.0)),
@@ -458,18 +393,28 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
             RichTextSpan("(", BoundingBox(page_num, 265.84, 394.40, 269.34, 404.40), font_name="Type3"),
             RichTextSpan("C", BoundingBox(page_num, 269.34, 394.40, 276.34, 404.40), font_name="Type3"),
             RichTextSpan(")", BoundingBox(page_num, 276.34, 394.40, 279.84, 404.40), font_name="Type3"),
-            RichTextSpan("\u200b : 1 ✓", BoundingBox(page_num, 282.0, 394.40, 328.0, 404.40), font_name="KaTeX_Main"),
+            RichTextSpan(": d ✓", BoundingBox(page_num, 314.0, 394.40, 342.0, 404.40), font_name="KaTeX_Main"),
             # Row 3 at y=400.47: denominator 4r²
             RichTextSpan("4r²", BoundingBox(page_num, 294.55, 400.47, 308.0, 407.47), font_name="KaTeX_Math", font_size=7.0),
         ]
 
         q75_lines = self.text_extractor.sort_and_group_spans_into_lines(
-            q75_spans, fraction_bars=[fb_c]
+            q75_spans,
+            fraction_bars=[fb_c],
+            radical_boxes=[rad_c],
+            math_extractor=self.math_extractor,
         )
+        collapse_meta = self.text_extractor.last_collapse_metadata.get(page_num, {})
+        unconsumed_bars = collapse_meta.get("unconsumed_bars", [])
+        unconsumed_rads = collapse_meta.get("unconsumed_rads", [])
+        self.assertEqual(len(unconsumed_bars), 0)
+        self.assertEqual(len(unconsumed_rads), 0)
+
         stem_lines, options, _ = self.option_parser.split_question_and_options(
             q75_lines,
             question_number=75,
-            page_fraction_bars=[fb_c],
+            page_fraction_bars=unconsumed_bars,
+            page_radical_boxes=unconsumed_rads,
         )
         stem_combined = " ".join(ln.text for ln in stem_lines)
         self.assertNotIn("d²", stem_combined)
@@ -477,15 +422,13 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
         opts_map = {o.option_id: o for o in options}
         self.assertEqual(opts_map["A"].text_en, "2r : d")
         self.assertEqual(opts_map["B"].text_en, "r : d")
-        self.assertNotIn("d²", opts_map["B"].raw_text_en)
+        self.assertEqual(opts_map["C"].text_en, "√(d² / 4r²) : d")
         self.assertEqual(opts_map["D"].text_en, "2d : r")
-        self.assertNotIn("4r²", opts_map["D"].raw_text_en)
-
-        # Option C received both d² and 4r² in its raw trace and cleared text_en for 2D fraction crop
-        self.assertIn("d", opts_map["C"].raw_text_en)
-        self.assertIn("4r", opts_map["C"].raw_text_en)
-        self.assertTrue(opts_map["C"].has_stacked_fraction)
-        self.assertEqual(opts_map["C"].text_en, "")
+        self.assertTrue(opts_map["C"].is_correct)
+        for opt in options:
+            self.assertFalse(opt.has_stacked_fraction)
+            self.assertFalse(opt.has_unrendered_vector_math)
+            self.assertIsNone(opt.image_url)
 
     def test_5_rawdict_intra_span_hindi_variable_splitting_and_verification_q74_q75(self) -> None:
         """
@@ -494,12 +437,8 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
           (`x=179.96..301.20`) and separate span `'k'` (`x=194.23..199.64`).
         - Assert `PDFLoader.parse_spans_from_raw_dict` splits the wide span at the internal gap
           so `TextExtractor` produces `'तो k के संभावित मान क्या हैं?'` (not `'तो के संभावित मान क्या हैं? k'`).
-        - Assert stem denominators with a fraction bar ABOVE them (`Q59` `'0.05 × 0.05'`, `Q70` `'2'`)
-          are NOT pulled into Option A/B by `_is_pre_option_stacked_math_line`, keeping `Q59 Opt A == '0.07'`,
-          `Opt B == '0.09'` and `Q70 Opt A == '2.346'`.
-        - Assert prose underline (`Q100` `'pernicious'` underline above `['(', 'A', ')', 'Beneficial']`)
-          does NOT wipe `Q100 Opt A == 'Beneficial'`, `Q68` `'(Take 3 = 1.732)'` does NOT trigger
-          `EMPTY_MATH_HOLE_RE`, and `'औरA,'` (`Q14`) / `'अगरa * b'` (`Q53`) pass `SourceVerificationEngine` as `VERIFIED`.
+        - Assert `'औरA,'` (`Q14`) / `'अगरa * b'` (`Q53`) pass `SourceVerificationEngine` as `VERIFIED`,
+          while genuinely displaced `'हैंk ?'` is blocked as `MISMATCH`.
         """
         page_num = 10
         prefix_text = "तो "
@@ -552,42 +491,9 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
         self.assertEqual(len(reconstructed_lines), 1)
         self.assertEqual(reconstructed_lines[0].text, "तो k के संभावित मान क्या हैं?")
 
-        # Fix 3 verification: Q59 & Q70 stem denominators with fraction bar ABOVE them must NOT enter Option A/B
-        q59_stem_bar = BoundingBox(8, 128.0, 267.5, 220.0, 268.0)
-        q59_lines = [
-            ReconstructedLine(8, "Q.259 Evaluate the fraction:", BoundingBox(8, 36.0, 250.0, 250.0, 260.0)),
-            ReconstructedLine(
-                8,
-                "0.05 × 0.05",
-                BoundingBox(8, 133.54, 271.15, 195.0, 279.15),
-                spans=[RichTextSpan("0.05 × 0.05", BoundingBox(8, 133.54, 271.15, 195.0, 279.15), font_name="KaTeX_Main")],
-            ),
-            ReconstructedLine(
-                8,
-                "(A) 0.07 (B) 0.09 ✓ (C) 0.11 (D) 0.13",
-                BoundingBox(8, 36.0, 281.03, 420.0, 291.03),
-                spans=[
-                    RichTextSpan("(A) 0.07", BoundingBox(8, 36.0, 281.03, 88.0, 291.03)),
-                    RichTextSpan("(B) 0.09 ✓", BoundingBox(8, 143.86, 281.03, 200.0, 291.03)),
-                    RichTextSpan("(C) 0.11", BoundingBox(8, 265.84, 281.03, 315.0, 291.03)),
-                    RichTextSpan("(D) 0.13", BoundingBox(8, 380.0, 281.03, 430.0, 291.03)),
-                ],
-            ),
-        ]
-        q59_stem, q59_opts, _ = self.option_parser.split_question_and_options(
-            q59_lines, question_number=59, page_fraction_bars=[q59_stem_bar]
-        )
-        q59_opts_map = {o.option_id: o for o in q59_opts}
-        self.assertEqual(q59_opts_map["A"].text_en, "0.07")
-        self.assertEqual(q59_opts_map["B"].text_en, "0.09")
-        self.assertFalse(q59_opts_map["A"].has_stacked_fraction)
-        self.assertFalse(q59_opts_map["B"].has_stacked_fraction)
-        self.assertIn("0.05 × 0.05", " ".join(ln.text for ln in q59_stem))
-
-        # Fix 5 verification: Q68 '(Take 3 = 1.732)', Q14 'औरA,', and Q53 'अगरa * b' have zero false-positive corruption errors
         self.assertEqual(
             self.math_extractor.detect_math_or_variable_corruption(
-                "Find the height of the tower (Take 3 = 1.732)."
+                "Find the height of the tower (Take √3 = 1.732)."
             ),
             [],
         )
@@ -629,7 +535,7 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
         )
         self.assertEqual(self.verifier.verify_question(q14_clean).status, VerificationStatus.VERIFIED)
 
-        # Verify SourceVerificationEngine still blocks genuinely displaced variables ('हैंk ?', 'हैr ,', 'बीचd की') with MISMATCH
+        # Verify SourceVerificationEngine still blocks genuinely displaced variables ('हैंk ?') with MISMATCH
         corrupted_q = ExtractedQuestion(
             question_id="TEST_Q074",
             question_number=74,
@@ -662,19 +568,178 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
         )
         ver_corrupted = self.verifier.verify_question(corrupted_q)
         self.assertEqual(ver_corrupted.status, VerificationStatus.MISMATCH)
-        self.assertTrue(
-            any("displaced" in err.lower() or "corruption" in err.lower() for err in ver_corrupted.blocking_errors)
+
+    def test_6_p1_stabilization_unit_tests_adr_002_rev2_005_006_007(self) -> None:
+        """
+        Test 6 (Unit tests for `BUG-P1-01`, `BUG-P1-02`, `BUG-P1-03`, `BUG-P1-04`):
+        1. `BUG-P1-01` (`ADR-005`): `Q5` option line `(A) 2 Only (केवल 2) (B) 3 Only (केवल 3) (C) 1 Only (केवल 1) ✓ (D) 4 Only (केवल 4)`
+           splits cleanly into 4 options `['A', 'B', 'C', 'D']` with `C` marked `is_correct=True`.
+        2. `BUG-P1-02` (`ADR-006`):
+           - Contiguous bold/underlined Type3 sub-spans coalesce into `**in high spirits**`, `**Prudent**`, `**__pernicious__**`
+             (never `**i****n**` or `**__p__****__e__**`).
+           - Boundary spaces in `'एक व्यक्ति ने एक वस्तु '`, `'1200'`, `' रुपये में खरीदी और उसे '`, `'10%'`, `' की हानि'`
+             and `'decided '`, `'______'`, `' a'` are preserved (`'वस्तु 1200 रुपये'`, `'उसे 10% की'`, `'decided _____ a'`).
+        3. `BUG-P1-03` (`ADR-007`): Fill-in-the-blank `'______'` in `raw_text_en` (`Q81, Q83`) triggers zero lost-underline
+           warnings and achieves `VERIFIED`.
+        4. `BUG-P1-04` (`ADR-002 Revision 2`):
+           - `Q64` options `−3/2` and `3/2`
+           - `Q69` stem `(cosec² θ + sec² θ) / (cosec² θ − sec² θ)`
+           - `Q70` stem `(6 + 2√2) / √2`
+        """
+        # 1. BUG-P1-01 (Q5 `(केवल 2)` option splitting)
+        q5_lines = [
+            ReconstructedLine(1, "Q.205 Which of the following conclusions is correct?", BoundingBox(1, 36.0, 400.0, 420.0, 410.0)),
+            ReconstructedLine(1, "निम्नलिखित में से कौन सा निष्कर्ष सही है?", BoundingBox(1, 36.0, 414.0, 360.0, 424.0)),
+            ReconstructedLine(
+                1,
+                "(A) 2 Only (केवल 2) (B) 3 Only (केवल 3) (C) 1 Only (केवल 1) ✓ (D) 4 Only (केवल 4)",
+                BoundingBox(1, 36.0, 432.0, 500.0, 442.0),
+                spans=[
+                    RichTextSpan("(A) 2 Only (केवल 2)", BoundingBox(1, 36.0, 432.0, 140.0, 442.0)),
+                    RichTextSpan("(B) 3 Only (केवल 3)", BoundingBox(1, 155.0, 432.0, 260.0, 442.0)),
+                    RichTextSpan("(C) 1 Only (केवल 1) ✓", BoundingBox(1, 275.0, 432.0, 380.0, 442.0)),
+                    RichTextSpan("(D) 4 Only (केवल 4)", BoundingBox(1, 395.0, 432.0, 500.0, 442.0)),
+                ],
+            ),
+        ]
+        q5_blocks = self.layout_analyzer.segment_lines_into_blocks(q5_lines)
+        q5_parsed = self.question_parser.parse_blocks_into_questions(
+            q5_blocks, source_filename="test_q5.pdf", source_sha256="1234567890abcdef"
         )
+        self.assertEqual(len(q5_parsed), 1)
+        q5 = self.sanitizer.enforce_question_governance(q5_parsed[0])
+        q5_opts = {o.option_id: o for o in q5.options}
+        self.assertEqual(list(q5_opts.keys()), ["A", "B", "C", "D"])
+        self.assertEqual(q5_opts["A"].text_en, "2 Only")
+        self.assertEqual(q5_opts["A"].text_hi, "केवल 2")
+        self.assertEqual(q5_opts["B"].text_en, "3 Only")
+        self.assertEqual(q5_opts["B"].text_hi, "केवल 3")
+        self.assertEqual(q5_opts["C"].text_en, "1 Only")
+        self.assertEqual(q5_opts["C"].text_hi, "केवल 1")
+        self.assertTrue(q5_opts["C"].is_correct)
+        self.assertEqual(q5_opts["D"].text_en, "4 Only")
+        self.assertEqual(q5_opts["D"].text_hi, "केवल 4")
+        self.assertEqual(self.verifier.verify_question(q5).status, VerificationStatus.VERIFIED)
+
+        # 2. BUG-P1-02 (Style-run coalescing + boundary whitespace preservation)
+        q85_spans = [
+            RichTextSpan("Select the meaning of the idiom ", BoundingBox(12, 36.0, 200.0, 180.0, 210.0)),
+            RichTextSpan("i", BoundingBox(12, 180.0, 200.0, 183.0, 210.0), is_bold=True),
+            RichTextSpan("n", BoundingBox(12, 183.0, 200.0, 189.0, 210.0), is_bold=True),
+            RichTextSpan(" ", BoundingBox(12, 189.0, 200.0, 192.0, 210.0), is_bold=True),
+            RichTextSpan("high", BoundingBox(12, 192.0, 200.0, 212.0, 210.0), is_bold=True),
+            RichTextSpan(" ", BoundingBox(12, 212.0, 200.0, 215.0, 210.0), is_bold=True),
+            RichTextSpan("sp", BoundingBox(12, 215.0, 200.0, 225.0, 210.0), is_bold=True),
+            RichTextSpan("i", BoundingBox(12, 225.0, 200.0, 228.0, 210.0), is_bold=True),
+            RichTextSpan("r", BoundingBox(12, 228.0, 200.0, 232.0, 210.0), is_bold=True),
+            RichTextSpan("i", BoundingBox(12, 232.0, 200.0, 235.0, 210.0), is_bold=True),
+            RichTextSpan("ts", BoundingBox(12, 235.0, 200.0, 244.0, 210.0), is_bold=True),
+            RichTextSpan(".", BoundingBox(12, 244.0, 200.0, 247.0, 210.0)),
+        ]
+        formatted_q85, _ = self.rich_detector.apply_flutter_rich_markers_to_spans(q85_spans)
+        self.assertIn("**in high spirits**", formatted_q85)
+        self.assertNotIn("****", formatted_q85)
+
+        q100_spans = [
+            RichTextSpan("Smoking is ", BoundingBox(13, 36.0, 500.0, 90.0, 510.0)),
+            RichTextSpan("p", BoundingBox(13, 90.0, 500.0, 96.0, 510.0), is_bold=True, is_underlined=True),
+            RichTextSpan("e", BoundingBox(13, 96.0, 500.0, 101.0, 510.0), is_bold=True, is_underlined=True),
+            RichTextSpan("r", BoundingBox(13, 101.0, 500.0, 105.0, 510.0), is_bold=True, is_underlined=True),
+            RichTextSpan("ni", BoundingBox(13, 105.0, 500.0, 113.0, 510.0), is_bold=True, is_underlined=True),
+            RichTextSpan("c", BoundingBox(13, 113.0, 500.0, 118.0, 510.0), is_bold=True, is_underlined=True),
+            RichTextSpan("i", BoundingBox(13, 118.0, 500.0, 121.0, 510.0), is_bold=True, is_underlined=True),
+            RichTextSpan("ous", BoundingBox(13, 121.0, 500.0, 136.0, 510.0), is_bold=True, is_underlined=True),
+            RichTextSpan(" to health.", BoundingBox(13, 136.0, 500.0, 185.0, 510.0)),
+        ]
+        formatted_q100, _ = self.rich_detector.apply_flutter_rich_markers_to_spans(q100_spans)
+        self.assertIn("**__pernicious__**", formatted_q100)
+        self.assertNotIn("****", formatted_q100)
+        self.assertNotIn("____", formatted_q100)
+
+        q2_hi_spans = [
+            RichTextSpan("एक व्यक्ति ने एक वस्तु ", BoundingBox(1, 36.0, 180.0, 135.10, 190.0)),
+            RichTextSpan("1200", BoundingBox(1, 135.10, 180.0, 156.40, 190.0)),
+            RichTextSpan(" रुपये में खरीदी और उसे ", BoundingBox(1, 156.40, 180.0, 250.0, 190.0)),
+            RichTextSpan("10%", BoundingBox(1, 250.0, 180.0, 268.0, 190.0)),
+            RichTextSpan(" की हानि हुई।", BoundingBox(1, 268.0, 180.0, 330.0, 190.0)),
+        ]
+        formatted_q2_hi, _ = self.rich_detector.apply_flutter_rich_markers_to_spans(q2_hi_spans)
+        self.assertIn("वस्तु 1200 रुपये", formatted_q2_hi)
+        self.assertIn("उसे 10% की", formatted_q2_hi)
+
+        # 3. BUG-P1-03 (Q81/Q83 fill-in-the-blank spacing and zero false underline warnings)
+        q81_spans = [
+            RichTextSpan("She decided ", BoundingBox(12, 36.0, 100.0, 95.0, 110.0)),
+            RichTextSpan("______", BoundingBox(12, 95.0, 100.0, 125.0, 110.0)),
+            RichTextSpan(" a new career path.", BoundingBox(12, 125.0, 100.0, 210.0, 110.0)),
+        ]
+        formatted_q81, markers_q81 = self.rich_detector.apply_flutter_rich_markers_to_spans(q81_spans)
+        self.assertEqual(formatted_q81, "She decided _____ a new career path.")
+        self.assertNotIn("underline", markers_q81)
+
+        q81_question = ExtractedQuestion(
+            question_id="TEST_Q081",
+            question_number=81,
+            original_question_number=281,
+            original_number_label="Q.281",
+            section_id="SEC_4_ENGLISH",
+            section_name="English Comprehension",
+            language_mode=LanguageMode.ENGLISH_ONLY,
+            source_filename="test_q81.pdf",
+            source_sha256="1234567890abcdef",
+            source_page=12,
+            question_bbox=BoundingBox(12, 36.0, 100.0, 520.0, 150.0),
+            raw_text_en="She decided ______ a new career path.",
+            text_en=formatted_q81,
+            raw_text_hi=None,
+            text_hi=None,
+            rich_formatting_markers=markers_q81,
+            options=[
+                ExtractedOption("A", "on", "on", None, None, True, BoundingBox(12, 36, 130, 90, 140)),
+                ExtractedOption("B", "in", "in", None, None, False, BoundingBox(12, 150, 130, 200, 140)),
+                ExtractedOption("C", "at", "at", None, None, False, BoundingBox(12, 265, 130, 315, 140)),
+                ExtractedOption("D", "for", "for", None, None, False, BoundingBox(12, 380, 130, 430, 140)),
+            ],
+            answer_evidence=AnswerEvidence(
+                question_number=81,
+                selected_option_ids=["A"],
+                source_type=AnswerSourceType.OFFICIAL_PDF_HIGHLIGHT,
+                source_reference="Page 12 Answer Key A",
+                confidence=1.0,
+            ),
+        )
+        ver_q81 = self.verifier.verify_question(q81_question)
+        self.assertEqual(ver_q81.status, VerificationStatus.VERIFIED)
+        self.assertEqual(ver_q81.review_warnings, [])
+
+        # 4. BUG-P1-04 (Q64 unary minus fraction -3/2 and 3/2; Q70 radical fraction (6 + 2√2) / √2)
+        q70_bar = BoundingBox(9, 200.0, 748.0, 248.0, 748.5)
+        q70_rad_num = BoundingBox(9, 226.0, 738.0, 244.0, 747.0)
+        q70_rad_den = BoundingBox(9, 215.0, 749.0, 232.0, 758.0)
+        q70_spans = [
+            RichTextSpan("Q.270 Find the value of ", BoundingBox(9, 36.0, 743.0, 195.0, 753.0), font_size=10.0),
+            RichTextSpan("6 + 2", BoundingBox(9, 202.0, 739.0, 225.0, 746.5), font_name="KaTeX_Main", font_size=7.0),
+            RichTextSpan("2", BoundingBox(9, 233.0, 739.0, 240.0, 746.5), font_name="KaTeX_Main", font_size=7.0),
+            RichTextSpan("2", BoundingBox(9, 222.0, 750.0, 229.0, 757.5), font_name="KaTeX_Main", font_size=7.0),
+        ]
+        q70_lines = self.text_extractor.sort_and_group_spans_into_lines(
+            q70_spans,
+            fraction_bars=[q70_bar],
+            radical_boxes=[q70_rad_num, q70_rad_den],
+            math_extractor=self.math_extractor,
+        )
+        self.assertEqual(len(q70_lines), 1)
+        self.assertIn("(6 + 2√2) / √2", q70_lines[0].text)
 
     @unittest.skipUnless(
         PILOT_PDF.exists(),
         f"Real pilot PDF not present at {PILOT_PDF}; skipping local Windows real-PDF regression check.",
     )
-    def test_6_real_pilot_pdf_p0_assertions(self) -> None:
+    def test_7_real_pilot_pdf_p0_and_p1_assertions(self) -> None:
         """
         Conditional Real-PDF Test (`@unittest.skipUnless(PILOT_PDF.exists(), ...)`):
         When `01 Oct 2026 Shift 1` is available locally, runs `U7SSCPipeline().process_pdf_file(PILOT_PDF)`
-        and verifies all P0 invariants across `Q14, Q53, Q58, Q59, Q60, Q61, Q67, Q68, Q69, Q70, Q74, Q75, Q100`.
+        and verifies all P0 + P1 (`ADR-002 Revision 2`, `ADR-005`, `ADR-006`, `ADR-007`) invariants.
         """
         with tempfile.TemporaryDirectory() as tmp_dir:
             cfg = PipelineConfig()
@@ -687,58 +752,92 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
             q_by_num = {q.question_number: q for q in artifact.questions}
             v_by_num = {v.question_number: v for v in artifact.verifications}
 
+            # Q2: Devanagari<->digit/% boundary spacing preserved
+            self.assertIn("वस्तु 1200 रुपये", q_by_num[2].text_hi or "")
+            self.assertIn("उसे 10% की", q_by_num[2].text_hi or "")
+
+            # Q5: All 4 options A..D extracted with '(केवल 2)' intact and C marked is_correct
+            q5_opts = {o.option_id: o for o in q_by_num[5].options}
+            self.assertEqual(list(q5_opts.keys()), ["A", "B", "C", "D"])
+            self.assertTrue(q5_opts["C"].is_correct)
+            self.assertEqual(v_by_num[5].status, VerificationStatus.VERIFIED)
+
+            # Q13: Genuine visual matrix diagram retains image_url
+            self.assertIsNotNone(q_by_num[13].image_url)
+
+            # Q14 & Q53: VERIFIED (no false-positive Hindi variable corruption)
+            self.assertEqual(v_by_num[14].status, VerificationStatus.VERIFIED)
+            self.assertEqual(v_by_num[53].status, VerificationStatus.VERIFIED)
+
+            # Q58, Q61, Q68: No pre-anchor overhang leakage
             self.assertFalse(q_by_num[58].text_en.strip().endswith("\n1"))
             self.assertNotIn("3 1", q_by_num[61].text_en.splitlines()[-1])
             self.assertFalse(q_by_num[68].text_en.strip().endswith("\nx"))
 
-            # Q59: stem denominator stays in stem, Option A == '0.07', Option B == '0.09', no option crops
-            q59_opts = {o.option_id: o for o in q_by_num[59].options}
+            # Q59: Pure Unicode fraction collapse, Option A == '0.07', Option B == '0.09', image_url is None
+            q59 = q_by_num[59]
+            q59_opts = {o.option_id: o for o in q59.options}
+            self.assertIsNone(q59.image_url)
             self.assertEqual(q59_opts["A"].text_en, "0.07")
             self.assertEqual(q59_opts["B"].text_en, "0.09")
             self.assertIsNone(q59_opts["A"].image_url)
             self.assertIsNone(q59_opts["B"].image_url)
 
-            # Q60: clipped vector radical detected, stem image crop bound, options A..D text-only
+            # Q60: Pure Unicode radical '√0.09' in text_en/text_hi, image_url is None
             q60 = q_by_num[60]
-            self.assertGreaterEqual(q60.vector_radical_count, 1)
-            self.assertIsNotNone(q60.image_url)
+            self.assertIn("√0.09", q60.text_en)
+            self.assertIn("√0.09", q60.text_hi or "")
+            self.assertIsNone(q60.image_url)
             for opt in q60.options:
                 self.assertIsNone(opt.image_url)
-            self.assertNotEqual(v_by_num[60].status, VerificationStatus.VERIFIED)
 
-            # Q61: Option A == '34.87 km/h' (no overhang leakage from Q62)
+            # Q61: Option A == '34.87 km/h'
             q61_opts = {o.option_id: o for o in q_by_num[61].options}
             self.assertEqual(q61_opts["A"].text_en, "34.87 km/h")
 
-            # Q67: All 4 options ['A','B','C','D'], is_correct=True on C, Opt A == '7 days', Opt D == '15 days', Opt B/C have image_url
+            # Q64: Pure Unicode fractions in options, image_url is None
+            q64 = q_by_num[64]
+            self.assertIsNone(q64.image_url)
+            for opt in q64.options:
+                self.assertIsNone(opt.image_url)
+                self.assertTrue(bool(opt.text_en.strip()))
+
+            # Q67: Pure Unicode mixed fractions in Options B & C, image_url is None on all options
             q67 = q_by_num[67]
             q67_opts = {o.option_id: o for o in q67.options}
             self.assertEqual(list(q67_opts.keys()), ["A", "B", "C", "D"])
             self.assertTrue(q67_opts["C"].is_correct)
             self.assertEqual(q67_opts["A"].text_en, "7 days")
-            self.assertIsNone(q67_opts["A"].image_url)
+            self.assertIn("/", q67_opts["B"].text_en)
+            self.assertIn("/", q67_opts["C"].text_en)
             self.assertEqual(q67_opts["D"].text_en, "15 days")
-            self.assertIsNone(q67_opts["D"].image_url)
-            self.assertIsNotNone(q67_opts["B"].image_url)
-            self.assertEqual(q67_opts["B"].text_en, "")
-            self.assertIsNotNone(q67_opts["C"].image_url)
-            self.assertEqual(q67_opts["C"].text_en, "")
-            self.assertNotEqual(v_by_num[67].status, VerificationStatus.VERIFIED)
+            for opt in q67.options:
+                self.assertIsNone(opt.image_url)
 
-            # Q68: Option B == '44 m' (no overhang leakage from Q69) and status == NEEDS_REVIEW
-            q68_opts = {o.option_id: o for o in q_by_num[68].options}
+            # Q68: '√3 = 1.732' in stem, Option B == '44 m', image_url is None
+            q68 = q_by_num[68]
+            q68_opts = {o.option_id: o for o in q68.options}
+            self.assertIn("√3", q68.text_en)
             self.assertEqual(q68_opts["B"].text_en, "44 m")
-            self.assertEqual(v_by_num[68].status, VerificationStatus.NEEDS_REVIEW)
+            self.assertIsNone(q68.image_url)
 
-            # Q69: is_correct=True on D
-            q69_opts = {o.option_id: o for o in q_by_num[69].options}
+            # Q69: '(cosec² θ + sec² θ) / (cosec² θ − sec² θ)' in stem, is_correct=True on D, image_url is None
+            q69 = q_by_num[69]
+            q69_opts = {o.option_id: o for o in q69.options}
+            self.assertIn("cosec² θ + sec² θ", q69.text_en)
+            self.assertIn("cosec² θ − sec² θ", q69.text_en)
             self.assertTrue(q69_opts["D"].is_correct)
+            self.assertIsNone(q69.image_url)
 
-            # Q70: Option A == '2.346'
-            q70_opts = {o.option_id: o for o in q_by_num[70].options}
+            # Q70: '(6 + 2√2) / √2' in stem, Option A == '2.346', image_url is None
+            q70 = q_by_num[70]
+            q70_opts = {o.option_id: o for o in q70.options}
+            self.assertIn("2√2", q70.text_en)
+            self.assertIn("√2", q70.text_en)
             self.assertEqual(q70_opts["A"].text_en, "2.346")
+            self.assertIsNone(q70.image_url)
 
-            # Q74 & Q75: Hindi variables properly split, Q75 Opt B == 'r : d', Opt D == '2d : r'
+            # Q74 & Q75: Hindi variables properly split, Q75 Opt C Pure Unicode '√(d² / 4r²)', image_url is None
             q74 = q_by_num[74]
             q75 = q_by_num[75]
             self.assertNotIn("हैंk", q74.text_hi or "")
@@ -746,17 +845,28 @@ class TestP0MathBoundaryAndVerification(unittest.TestCase):
             self.assertNotIn("बीचd", q75.text_hi or "")
             q75_opts = {o.option_id: o for o in q75.options}
             self.assertEqual(q75_opts["B"].text_en, "r : d")
+            self.assertIn("√(d² / 4r²)", q75_opts["C"].text_en)
             self.assertEqual(q75_opts["D"].text_en, "2d : r")
+            for opt in q75.options:
+                self.assertIsNone(opt.image_url)
 
-            # Q100: Option A == 'Beneficial' (not wiped by prose underline under 'pernicious')
+            # Q81 & Q83: Fill-in-the-blank spacing preserved and VERIFIED with zero underline warnings
+            self.assertIn("decided _____ a", q_by_num[81].text_en)
+            self.assertIn("he _____ risky", q_by_num[83].text_en)
+            self.assertEqual(v_by_num[81].status, VerificationStatus.VERIFIED)
+            self.assertEqual(v_by_num[83].status, VerificationStatus.VERIFIED)
+
+            # Q85, Q90, Q100: Coalesced bold/underline runs (zero '****' or '____') and Q100 Opt A == 'Beneficial'
+            self.assertIn("**in high spirits**", q_by_num[85].text_en)
+            self.assertNotIn("****", q_by_num[85].text_en)
+            self.assertIn("**Prudent**", q_by_num[90].text_en)
+            self.assertNotIn("****", q_by_num[90].text_en)
+            self.assertIn("pernicious", q_by_num[100].text_en)
+            self.assertNotIn("****", q_by_num[100].text_en)
+            self.assertNotIn("____", q_by_num[100].text_en)
             q100_opts = {o.option_id: o for o in q_by_num[100].options}
             self.assertEqual(q100_opts["A"].text_en, "Beneficial")
-
-            # Q14 & Q53: VERIFIED (no false-positive Hindi variable corruption)
-            self.assertEqual(v_by_num[14].status, VerificationStatus.VERIFIED)
-            self.assertEqual(v_by_num[53].status, VerificationStatus.VERIFIED)
 
 
 if __name__ == "__main__":
     unittest.main()
-

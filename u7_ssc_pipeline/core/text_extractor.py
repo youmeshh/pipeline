@@ -44,17 +44,71 @@ class TextExtractor:
 
     def __init__(self, line_y_tolerance: float = 3.5) -> None:
         self.line_y_tolerance = line_y_tolerance
+        self.last_collapse_metadata: dict[int, dict] = {}
+
+    @staticmethod
+    def needs_script_or_blank_boundary_space(prev_char: str, next_char: str) -> bool:
+        """
+        Return True if a space must be inserted at the boundary between `prev_char`
+        and `next_char` when joining adjacent spans:
+        - Devanagari <-> ASCII letter, ASCII digit (0-9), '%', '°', or '√'
+        - Alphanumeric/Devanagari <-> fill-in-the-blank underscore '_'
+        - Word/operator <-> '√'
+        Never inserts space before punctuation (,।?:;).) or inside algebraic terms (64x²).
+        """
+        if not prev_char or not next_char:
+            return False
+        if prev_char.isspace() or next_char.isspace():
+            return False
+        if next_char in (",", ".", "?", "!", ":", ";", ")", "]", "।", "%", "°"):
+            return False
+        if prev_char in ("(", "["):
+            return False
+
+        prev_is_dev = bool(DEVANAGARI_CHAR_RE.match(prev_char))
+        next_is_dev = bool(DEVANAGARI_CHAR_RE.match(next_char))
+        prev_is_lat = bool(LATIN_CHAR_RE.match(prev_char))
+        next_is_lat = bool(LATIN_CHAR_RE.match(next_char))
+
+        if prev_is_dev and (next_is_lat or next_char.isdigit() or next_char == "√"):
+            return True
+        if (prev_is_lat or prev_char.isdigit() or prev_char in ("%", "°", "²", "³", "⁴")) and next_is_dev:
+            return True
+        if prev_char == "_" and (next_is_lat or next_char.isdigit() or next_is_dev):
+            return True
+        if (prev_is_lat or prev_char.isdigit() or prev_is_dev) and next_char == "_":
+            return True
+        if next_char == "√" and (prev_is_lat or prev_is_dev or prev_char in ("+", "−", "=", ":")):
+            return True
+        return False
+
+    @staticmethod
+    def normalize_bilingual_and_blank_spacing(text: str) -> str:
+        """
+        Ensure clean whitespace around fill-in-the-blank runs (`_____`) and at
+        Devanagari <-> multi-digit/percent boundaries (`वस्तु 1200 रुपये`, `उसे 10% की`)
+        without altering punctuation or single-letter corruption test patterns.
+        """
+        if not text:
+            return ""
+        out = re.sub(r"([\u0900-\u097F])(\d)", r"\1 \2", text)
+        out = re.sub(r"(\d+[%°]?)([\u0900-\u097F])", r"\1 \2", out)
+        out = re.sub(r"([A-Za-z0-9\u0900-\u097F])(_{3,})", r"\1 \2", out)
+        out = re.sub(r"(_{3,})([A-Za-z0-9\u0900-\u097F])", r"\1 \2", out)
+        return out
 
     def sort_and_group_spans_into_lines(
         self,
         spans: List[RichTextSpan],
         fraction_bars: Optional[List[BoundingBox]] = None,
+        radical_boxes: Optional[List[BoundingBox]] = None,
+        math_extractor: Optional[object] = None,
     ) -> List[ReconstructedLine]:
         """
         Group spans by baseline vertical proximity (`line_y_tolerance`) and sort
-        left-to-right (`x0`), merging true superscripts/subscripts onto their parent line
-        while enforcing a strict Fraction-Bar Barrier so 3-tier mixed fractions (e.g. Q67
-        `11 2/3` or Q64 `14 3/5`) are never crushed into `'1123 days'`.
+        left-to-right (`x0`), running deterministic 2D math collapse (`collapse_2d_math_spans`)
+        before row clustering when `fraction_bars` or `radical_boxes` are present, and
+        keeping the Fraction-Bar Barrier active for any unconsumed fraction bar.
         """
         if not spans:
             return []
@@ -65,10 +119,47 @@ class TextExtractor:
         if not valid_spans:
             return []
 
-        bars = fraction_bars or []
+        bars = list(fraction_bars or [])
+        rads = list(radical_boxes or [])
+        self.last_collapse_metadata = {}
+
+        if bars or rads or math_extractor is not None:
+            from core.math_extractor import MathExtractor
+
+            me = math_extractor if isinstance(math_extractor, MathExtractor) else MathExtractor()
+            if bars or rads:
+                pages = sorted({s.bbox.page_number for s in valid_spans})
+                collapsed_all: List[RichTextSpan] = []
+                remaining_bars: List[BoundingBox] = []
+                for pg in pages:
+                    pg_spans = [s for s in valid_spans if s.bbox.page_number == pg]
+                    pg_bars = [b for b in bars if b.page_number == pg]
+                    pg_rads = [r for r in rads if r.page_number == pg]
+                    c_spans, meta = me.collapse_2d_math_spans(
+                        page_number=pg,
+                        spans=pg_spans,
+                        radical_boxes=pg_rads,
+                        fraction_bars=pg_bars,
+                    )
+                    self.last_collapse_metadata[pg] = meta
+                    collapsed_all.extend(c_spans)
+                    remaining_bars.extend(meta.get("unconsumed_bars", []))
+                valid_spans = [
+                    s for s in collapsed_all if s.text.strip() or s.text == " "
+                ]
+                bars = remaining_bars
+                if not valid_spans:
+                    return []
+
         non_empty_sizes = sorted(
-            s.font_size for s in valid_spans if s.text.strip() and s.font_size > 0
+            s.font_size
+            for s in valid_spans
+            if s.text.strip() and s.font_size >= 8.5 and not s.is_superscript and not s.is_subscript
         )
+        if not non_empty_sizes:
+            non_empty_sizes = sorted(
+                s.font_size for s in valid_spans if s.text.strip() and s.font_size > 0
+            )
         baseline_size = (
             non_empty_sizes[len(non_empty_sizes) // 2] if non_empty_sizes else 10.0
         )
@@ -100,7 +191,6 @@ class TextExtractor:
             if not page_bars:
                 return False
 
-            # Find fraction bars that sp_a horizontally overlaps/straddles and is vertically close to
             a_candidate_bars = [
                 bar
                 for bar in page_bars
@@ -120,7 +210,6 @@ class TextExtractor:
                     bar_mid_y = (bar.y0 + bar.y1) / 2.0
                     if abs(c_mid_y - bar_mid_y) > 13.5:
                         continue
-                    # Both sp_a and c horizontally overlap/straddle the SAME fraction bar:
                     if (upper_y - 0.5) <= bar_mid_y <= (lower_y + 0.5) and abs(a_mid_y - c_mid_y) >= 1.5:
                         return True
                     if abs(sp_a.bbox.y0 - c.bbox.y0) > 2.2:
@@ -148,7 +237,6 @@ class TextExtractor:
                     sum((c.bbox.y0 + c.bbox.y1) / 2.0 for c in cluster) / len(cluster)
                 )
 
-                # Tight baseline match for full-size spans (never use 2.4x blanket KaTeX tolerance!)
                 if (
                     abs(sp.bbox.y0 - cluster_y0) <= self.line_y_tolerance
                     or abs(mid_y - cluster_mid_y) <= min(4.2, self.line_y_tolerance * 1.2)
@@ -157,8 +245,6 @@ class TextExtractor:
                     placed = True
                     break
 
-                # Restricted 2.2x vertical attachment ONLY for true superscript/subscript spans
-                # horizontally adjacent to an existing span in the cluster
                 if is_true_script and abs(mid_y - cluster_mid_y) <= (self.line_y_tolerance * 2.2):
                     has_adjacent_neighbor = any(
                         abs(sp.bbox.x0 - nb.bbox.x1) <= 6.0
@@ -173,8 +259,6 @@ class TextExtractor:
             if not placed:
                 row_clusters.append([sp])
 
-        # Second pass: attach any true superscript that sat slightly above its parent baseline span
-        # (and was therefore visited before the baseline span in sorted_by_y)
         if len(row_clusters) >= 2:
             merged_clusters: List[List[RichTextSpan]] = []
             skip_indices = set()
@@ -254,38 +338,88 @@ class TextExtractor:
         return ordered
 
     def _build_line_from_group(self, group: List[RichTextSpan]) -> ReconstructedLine:
+        from core.math_extractor import SUBSCRIPT_MAP, SUPERSCRIPT_MAP
+
         ordered = sorted(group, key=lambda s: s.bbox.x0)
+        non_script_sizes = [
+            s.font_size
+            for s in ordered
+            if s.text.strip() and s.font_size >= 8.5 and not s.is_superscript and not s.is_subscript
+        ]
+        ref_size = max(non_script_sizes) if non_script_sizes else 9.5
+
         parts: List[str] = []
         prev_x1: Optional[float] = None
         prev_text: str = ""
+        prev_normal_sp: Optional[RichTextSpan] = None
 
         for sp in ordered:
             chunk = sp.text
             if not chunk:
                 continue
+
+            # Detect spatial superscript / subscript on inline math spans (e.g. 64x² + kxy + 81y²)
+            is_spatial_super = False
+            is_spatial_sub = False
+            if (
+                prev_normal_sp is not None
+                and chunk.strip()
+                and abs(sp.bbox.x0 - prev_normal_sp.bbox.x1) <= 6.0
+            ):
+                prev_mid_y = (prev_normal_sp.bbox.y0 + prev_normal_sp.bbox.y1) / 2.0
+                curr_mid_y = (sp.bbox.y0 + sp.bbox.y1) / 2.0
+                dy = prev_mid_y - curr_mid_y
+                is_smaller = (0 < sp.font_size <= ref_size * 0.82) or (
+                    prev_normal_sp.font_size > 0 and 0 < sp.font_size <= prev_normal_sp.font_size * 0.86
+                )
+                if is_smaller and dy >= 1.2 and re.fullmatch(r"[0-9+\-nxyoO]+", chunk.strip()):
+                    is_spatial_super = True
+                    sp.is_superscript = True
+                elif is_smaller and (-dy) >= 1.4 and re.fullmatch(r"[0-9+\-]+", chunk.strip()):
+                    is_spatial_sub = True
+                    sp.is_subscript = True
+
+            if sp.is_superscript or is_spatial_super:
+                st = chunk.strip()
+                if st in ("o", "O", "0") and prev_normal_sp and prev_normal_sp.text.strip()[-1:].isdigit():
+                    parts.append("°")
+                    prev_text = "°"
+                else:
+                    tr = st.translate(SUPERSCRIPT_MAP)
+                    parts.append(tr)
+                    prev_text = tr
+                prev_x1 = max(prev_x1, sp.bbox.x1) if prev_x1 is not None else sp.bbox.x1
+                continue
+
+            if sp.is_subscript or is_spatial_sub:
+                tr = chunk.strip().translate(SUBSCRIPT_MAP)
+                parts.append(tr)
+                prev_text = tr
+                prev_x1 = max(prev_x1, sp.bbox.x1) if prev_x1 is not None else sp.bbox.x1
+                continue
+
             needs_space = False
             if prev_x1 is not None and (sp.bbox.x0 - prev_x1) > 2.0:
                 needs_space = True
             elif prev_text and chunk:
-                # Script boundary between Devanagari word and inline Latin/KaTeX variable
-                p_last = prev_text.rstrip()[-1:] if prev_text.rstrip() else ""
-                c_first = chunk.lstrip()[:1] if chunk.lstrip() else ""
-                if p_last and c_first:
-                    if (
-                        (DEVANAGARI_CHAR_RE.match(p_last) and LATIN_CHAR_RE.match(c_first))
-                        or (LATIN_CHAR_RE.match(p_last) and DEVANAGARI_CHAR_RE.match(c_first))
-                    ):
-                        # Only insert space if not already separated by space
-                        if not prev_text.endswith(" ") and not chunk.startswith(" "):
-                            needs_space = True
+                if prev_text.endswith(" ") or chunk.startswith(" "):
+                    needs_space = True
+                else:
+                    p_last = prev_text.rstrip()[-1:] if prev_text.rstrip() else ""
+                    c_first = chunk.lstrip()[:1] if chunk.lstrip() else ""
+                    if self.needs_script_or_blank_boundary_space(p_last, c_first):
+                        needs_space = True
 
             if needs_space and parts and not parts[-1].endswith(" ") and not chunk.startswith(" "):
                 parts.append(" ")
             parts.append(chunk)
             prev_x1 = max(prev_x1, sp.bbox.x1) if prev_x1 is not None else sp.bbox.x1
             prev_text = chunk
+            if chunk.strip():
+                prev_normal_sp = sp
 
-        joined = re.sub(r" {2,}", " ", "".join(parts)).strip()
+        joined = self.normalize_bilingual_and_blank_spacing("".join(parts))
+        joined = re.sub(r" {2,}", " ", joined).strip()
         page_num = ordered[0].bbox.page_number
         bbox = BoundingBox(
             page_number=page_num,

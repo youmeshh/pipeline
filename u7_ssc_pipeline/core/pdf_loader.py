@@ -436,11 +436,31 @@ class PDFLoader:
         if not raw_entries:
             return []
 
-        all_spans = [entry[0] for entry in raw_entries]
+        # Pass 1: Split multi-token KaTeX glyph runs into per-token spans
+        pass1_entries: List[Tuple[RichTextSpan, List[Dict[str, Any]], Dict[str, Any], bool]] = []
+        for sp, chars, raw_span in raw_entries:
+            is_katex_font = any(
+                kw in sp.font_name.lower()
+                for kw in ("katex", "cmmi", "cmsy", "cmex", "math")
+            )
+            if is_katex_font and chars and len(chars) >= 2:
+                katex_tokens = PDFLoader._split_katex_span_into_tokens(
+                    page_number=page_number,
+                    parent_span=sp,
+                    chars=chars,
+                    raw_span=raw_span,
+                )
+                for kt in katex_tokens:
+                    pass1_entries.append((kt, [], raw_span, True))
+            else:
+                pass1_entries.append((sp, chars, raw_span, is_katex_font))
+
+        all_spans = [entry[0] for entry in pass1_entries]
         final_spans: List[RichTextSpan] = []
 
-        for sp, chars, raw_span in raw_entries:
-            if not chars or len(chars) < 2:
+        # Pass 2: Split wide non-KaTeX prose/Devanagari spans around enclosed inline tokens
+        for sp, chars, raw_span, is_katex_font in pass1_entries:
+            if is_katex_font or not chars or len(chars) < 2:
                 final_spans.append(sp)
                 continue
 
@@ -451,8 +471,7 @@ class PDFLoader:
                 if other is not sp
                 and other.text.strip()
                 and abs(sp_mid_y - ((other.bbox.y0 + other.bbox.y1) / 2.0)) <= 6.0
-                and other.bbox.x0 > sp.bbox.x0 + 1.0
-                and other.bbox.x1 < sp.bbox.x1 - 1.0
+                and (sp.bbox.x0 + 1.0) < ((other.bbox.x0 + other.bbox.x1) / 2.0) < (sp.bbox.x1 - 1.0)
                 and other.bbox.width < (sp.bbox.width - 2.0)
             ]
             if not enclosed_others:
@@ -470,6 +489,84 @@ class PDFLoader:
             final_spans.extend(slices)
 
         return final_spans
+
+    @staticmethod
+    def _split_katex_span_into_tokens(
+        page_number: int,
+        parent_span: RichTextSpan,
+        chars: List[Dict[str, Any]],
+        raw_span: Dict[str, Any],
+    ) -> List[RichTextSpan]:
+        """
+        Split a multi-token KaTeX span (e.g. `'cosec   +   sec'`, `'2       2'`, `'θ       θ'`,
+        `'(2.7)-(1.3)'`, `'3   3   2'`) into individual token spans at whitespace characters
+        or horizontal inter-character gaps (`>= 1.8pt`), assigning each token its exact per-char bbox.
+        """
+        tokens: List[List[Dict[str, Any]]] = []
+        current: List[Dict[str, Any]] = []
+        prev_x1: Optional[float] = None
+
+        for ch_entry in chars:
+            c_str = str(ch_entry.get("c", ""))
+            if not c_str or c_str in ("\u200b", "\u200c", "\u200d", "\ufeff"):
+                continue
+            if c_str.isspace():
+                if current:
+                    tokens.append(current)
+                    current = []
+                prev_x1 = None
+                continue
+
+            c_bbox = ch_entry.get("bbox")
+            if c_bbox and len(c_bbox) >= 4:
+                cx0, cx1 = float(c_bbox[0]), float(c_bbox[2])
+            else:
+                cx0, cx1 = parent_span.bbox.x0, parent_span.bbox.x1
+
+            if current and prev_x1 is not None and (cx0 - prev_x1) >= 1.8:
+                tokens.append(current)
+                current = []
+
+            current.append(ch_entry)
+            prev_x1 = cx1
+
+        if current:
+            tokens.append(current)
+
+        if not tokens:
+            return []
+        if len(tokens) == 1:
+            tok_txt = "".join(str(c.get("c", "")) for c in tokens[0])
+            if tok_txt == parent_span.text:
+                return [parent_span]
+
+        emitted: List[RichTextSpan] = []
+        for tok_chars in tokens:
+            tok_txt = "".join(str(c.get("c", "")) for c in tok_chars).strip()
+            if not tok_txt:
+                continue
+            c_boxes = [c.get("bbox") for c in tok_chars if c.get("bbox") and len(c.get("bbox")) >= 4]
+            if c_boxes:
+                tx0 = min(float(b[0]) for b in c_boxes)
+                ty0 = min(float(b[1]) for b in c_boxes)
+                tx1 = max(float(b[2]) for b in c_boxes)
+                ty1 = max(float(b[3]) for b in c_boxes)
+            else:
+                tx0, ty0, tx1, ty1 = (
+                    parent_span.bbox.x0,
+                    parent_span.bbox.y0,
+                    parent_span.bbox.x1,
+                    parent_span.bbox.y1,
+                )
+            emitted.append(
+                PDFLoader._build_span_from_raw_fields(
+                    page_number=page_number,
+                    text_val=tok_txt,
+                    raw_bbox=(tx0, ty0, max(tx0 + 0.5, tx1), ty1),
+                    raw_span=raw_span,
+                )
+            )
+        return emitted if emitted else [parent_span]
 
     @staticmethod
     def _split_span_chars_around_enclosed_spans(

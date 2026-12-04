@@ -29,6 +29,7 @@ import argparse
 import gc
 import hashlib
 import json
+import re
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
@@ -661,7 +662,7 @@ class U7SSCPipeline:
                         if not is_katex_sp:
                             alpha_words = [
                                 w.lower()
-                                for w in __import__("re").findall(r"[A-Za-z]{3,}", sp.text)
+                                for w in re.findall(r"[A-Za-z]{3,}", sp.text)
                             ]
                             if any(w not in allowed_math_words for w in alpha_words):
                                 is_prose_underline = True
@@ -737,7 +738,16 @@ class U7SSCPipeline:
             direct_lines = self.text_extractor.sort_and_group_spans_into_lines(
                 direct_spans,
                 fraction_bars=p_bars,
+                radical_boxes=p_rads,
+                math_extractor=self.math_extractor,
             )
+
+            # ADR-002 Revision 2: Only retain UNCONSUMED vector fraction bars and radicals
+            # so cleanly collapsed Pure Unicode 2D math questions/options keep image_url = None
+            collapse_meta = self.text_extractor.last_collapse_metadata.get(p_num, {})
+            if collapse_meta:
+                page_fraction_bars[p_num] = list(collapse_meta.get("unconsumed_bars", []))
+                page_radical_boxes[p_num] = list(collapse_meta.get("unconsumed_rads", []))
 
             page_lines = direct_lines
             if page_cls.category in (
